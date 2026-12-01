@@ -1,0 +1,882 @@
+// Asteroid Miner – basic flight mechanics
+// Controls: A / D or Left / Right arrows to rotate, W or Up arrow to thrust.
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+// ---------- Assets ----------
+const ASSET_PATHS = {
+  shipIdle: 'Assets/Hero Ship/hero_ship_idle.svg',
+  shipThrust: 'Assets/Hero Ship/hero_ship_thrust.svg',
+  copper: 'Assets/Asteroids/asteroid_copper.svg',
+  crystal: 'Assets/Asteroids/asteroid_crystal.svg',
+  gold: 'Assets/Asteroids/asteroid_gold.svg',
+  ice: 'Assets/Asteroids/asteroid_ice.svg',
+  stone: 'Assets/Asteroids/asteroid_stone.svg',
+  bolt: 'Assets/Hero Ship/Weapons/blue_laser_bolt_sheet.png',
+};
+const ASTEROID_TYPES = ['copper', 'crystal', 'gold', 'ice', 'stone'];
+
+const images = {};
+function loadImage(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Failed to load ' + src));
+    img.src = encodeURI(src);
+  });
+}
+
+// ---------- Settings ----------
+const SHIP_SCALE = 1.25;       // ship sprite is 112px
+const ROTATE_SPEED = 3.2;      // radians per second
+const THRUST = 420;            // pixels per second squared
+const DRAG = 0.35;             // gentle damping per second (ship only)
+const MAX_SPEED = 750;         // ship top speed in pixels per second
+const CHUNK_SIZE = 700;        // world is split into square chunks
+const LOAD_CHUNKS = 3;         // chunks kept loaded around the ship
+const UNLOAD_CHUNKS = 5;       // chunks further than this are discarded
+const SAFE_RADIUS = 220;       // keep the start area clear of asteroids
+const SHIP_RADIUS = 0.28 * 112 * SHIP_SCALE;  // collision circle for the ship
+const ASTEROID_RADIUS = 0.38 * 96;            // collision circle at scale 1
+const SHIP_MASS = 1.5;         // asteroid mass = scale squared
+const BOUNCE = 0.5;            // 0 = stops dead, 1 = perfectly bouncy
+const COLLISION_PASSES = 2;    // extra passes help with piles of asteroids
+
+// Laser bolts (sprite sheet: 8 frames of 362x114 side by side, bolt points right)
+const BOLT_FRAMES = 8;
+const BOLT_FRAME_TIME = 0.09;  // seconds per animation frame
+const BOLT_SCALE = 0.2;        // sprite scale (about 72px long)
+const BOLT_SPEED = 1100;       // pixels per second, added to the ship's velocity
+const BOLT_LIFETIME = 1.1;     // seconds before a bolt fades out
+const BOLT_RADIUS = 8;         // used for hit detection against asteroids
+const FIRE_INTERVAL = 0.16;    // seconds between shots while Space is held
+// Mining
+const HEALTH_PER_MASS = 40;    // asteroid health = mass x this (bigger rocks take longer)
+const BOLT_DAMAGE = 10;        // health removed by each bolt
+const FRAGMENT_SIZES = 6;          // artwork per type: <type>_01 (biggest) to <type>_06 (smallest)
+const DEBRIS_SCALE = 2.5;          // sprite scale (the fragment art is 24px)
+const DEBRIS_SPEED = [100, 260];   // pixels per second they fly outwards at
+const DEBRIS_LIFE = [1.0, 1.8];    // seconds before a piece has fully faded
+const DEBRIS_FADE_START = 0.4;     // fraction of its life before it starts fading
+const DUST_COLOURS = {         // dust tint for each asteroid type (r, g, b)
+  copper: '200, 120, 70',
+  crystal: '170, 120, 230',
+  gold: '235, 195, 80',
+  ice: '150, 200, 240',
+  stone: '150, 145, 160',
+};
+
+// Mining laser (press 2 to select, 1 for the bolts; hold Space to fire)
+const MINING_RANGE = 450;        // pixels the beam reaches
+const MINING_DPS = 130;          // damage per second to an asteroid (the bolts do about 60)
+const MINING_ORIGIN_OFFSET = 62; // how far ahead of the ship's centre the beam starts
+const MINING_BEAM_WIDTH = 9;     // pixels, the bright part of the beam
+const MINING_COLOUR = '90, 255, 170'; // r, g, b
+
+// Resources (only these asteroid types drop them)
+const RESOURCE_TYPES = ['copper', 'gold', 'crystal'];
+const RESOURCE_DROP_PER_MASS = [1.5, 3.5]; // min and max drops per unit of asteroid mass
+const PICKUP_ART_SIZE = 3;       // which fragment sprite is used for a pickup (0 = _01 ... 5 = _06)
+const PICKUP_SCALE = 3.5;        // pickup sprite scale (the art is 24px)
+const PICKUP_FLOAT_TIME = [1.5, 2.5]; // seconds they hang around before heading for the ship
+const PICKUP_RAMP_TIME = 1.0;    // seconds to ease from floating to heading for the ship
+const PICKUP_DRIFT_SPEED = 50;   // pixels per second they float towards the ship
+const MAGNET_RANGE = 500;        // within this distance they float faster
+const MAGNET_BOOST = 260;        // extra speed when right next to the ship
+const COLLECT_RADIUS = 70;       // collected when this close to the ship's centre
+const PICKUP_CULL_DISTANCE = 3500; // pickups left this far behind are discarded
+const HUD_MARGIN = 16;           // gap between the resource counter and the screen edge
+
+// Health bars
+const SHOW_FULL_HEALTH_BARS = false; // false = only show a bar once an asteroid is damaged
+const HEALTH_BAR_HEIGHT = 5;         // pixels
+const HEALTH_BAR_GAP = 12;           // pixels between the asteroid's top and the bar
+const HEALTH_BAR_MIN_WIDTH = 28;     // pixels, so tiny fragments still get a readable bar
+
+const IMPACT_TIME = 0.2;       // how long the squish effect lasts (seconds)
+const IMPACT_FLATTEN = 0.8;    // how much the bolt compresses along its path (0-1)
+const IMPACT_SPREAD = 1.4;     // how much it widens sideways, as extra scale
+const GUN_SIDE_OFFSET = 34;    // how far out on each wing the bolts spawn
+const GUN_FORWARD_OFFSET = 8;  // how far ahead of the ship's centre they spawn
+
+// ---------- Input ----------
+const keys = new Set();
+window.addEventListener('keydown', (e) => {
+  keys.add(e.code);
+  if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
+});
+window.addEventListener('keyup', (e) => keys.delete(e.code));
+window.addEventListener('blur', () => keys.clear());
+
+let weapon = 'bolts'; // 'bolts' or 'mining'
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Digit1' || e.code === 'Numpad1') weapon = 'bolts';
+  if (e.code === 'Digit2' || e.code === 'Numpad2') weapon = 'mining';
+});
+
+const left = () => keys.has('KeyA') || keys.has('ArrowLeft');
+const right = () => keys.has('KeyD') || keys.has('ArrowRight');
+const thrusting = () => keys.has('KeyW') || keys.has('ArrowUp');
+const firing = () => keys.has('Space');
+
+// ---------- Infinite asteroid field ----------
+// Each chunk's asteroids are generated deterministically from its coordinates.
+// Chunks near the ship are loaded and simulated; distant ones are discarded
+// and regenerated fresh if the ship returns.
+function mulberry32(seed) {
+  return function () {
+    seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function hashChunk(cx, cy) {
+  let h = Math.imul(cx, 374761393) ^ Math.imul(cy, 668265263);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return h ^ (h >>> 16);
+}
+
+function generateChunk(cx, cy, home) {
+  const rand = mulberry32(hashChunk(cx, cy));
+  const count = 1 + Math.floor(rand() * 3); // 1–3 asteroids per chunk
+  const asteroids = [];
+  for (let i = 0; i < count; i++) {
+    const x = cx * CHUNK_SIZE + rand() * CHUNK_SIZE;
+    const y = cy * CHUNK_SIZE + rand() * CHUNK_SIZE;
+    const scale = 0.7 + rand() * 1.1;
+    const asteroid = {
+      x, y,
+      vx: 0, vy: 0,
+      type: ASTEROID_TYPES[Math.floor(rand() * ASTEROID_TYPES.length)],
+      scale,
+      radius: ASTEROID_RADIUS * scale,
+      mass: scale * scale,
+      angle: rand() * Math.PI * 2,
+      spin: (rand() - 0.5) * 0.6,
+    };
+    asteroid.health = asteroid.maxHealth = asteroid.mass * HEALTH_PER_MASS;
+    asteroid.home = home; // the chunk this asteroid belongs to
+    if (Math.hypot(x, y) < SAFE_RADIUS) continue;
+    // Don't spawn on top of another asteroid from the same chunk.
+    const overlaps = asteroids.some(
+      (o) => Math.hypot(o.x - x, o.y - y) < o.radius + asteroid.radius
+    );
+    if (!overlaps) asteroids.push(asteroid);
+  }
+  return asteroids;
+}
+
+const chunks = new Map(); // "cx,cy" -> { cx, cy, asteroids }
+let asteroids = [];       // flat list of every loaded asteroid
+
+function updateChunks() {
+  const scx = Math.floor(ship.x / CHUNK_SIZE);
+  const scy = Math.floor(ship.y / CHUNK_SIZE);
+
+  for (let cy = scy - LOAD_CHUNKS; cy <= scy + LOAD_CHUNKS; cy++) {
+    for (let cx = scx - LOAD_CHUNKS; cx <= scx + LOAD_CHUNKS; cx++) {
+      const key = cx + ',' + cy;
+      if (!chunks.has(key)) {
+        const chunk = { cx, cy, asteroids: [] };
+        chunk.asteroids = generateChunk(cx, cy, chunk);
+        chunks.set(key, chunk);
+      }
+    }
+  }
+
+  for (const [key, chunk] of chunks) {
+    if (Math.abs(chunk.cx - scx) > UNLOAD_CHUNKS || Math.abs(chunk.cy - scy) > UNLOAD_CHUNKS) {
+      chunks.delete(key);
+    }
+  }
+
+  asteroids = [];
+  for (const chunk of chunks.values()) asteroids.push(...chunk.asteroids);
+}
+
+// ---------- State ----------
+const ship = { x: 0, y: 0, vx: 0, vy: 0, angle: 0 }; // angle 0 = pointing up
+let time = 0;
+let bolts = [];
+let impacts = []; // bolts squashing against an asteroid
+let dust = [];    // dust clouds and specks from broken asteroids
+let debris = [];  // rock fragments flying out of broken asteroids
+let pickups = []; // resources floating towards the ship
+const beam = { active: false, x0: 0, y0: 0, x1: 0, y1: 0, hit: null }; // the mining laser this frame
+const resources = { copper: 0, gold: 0, crystal: 0 }; // what the player has collected
+let fireCooldown = 0;
+let nextGunSide = -1; // alternates between the left (-1) and right (1) wing
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.floor(window.innerWidth * dpr);
+  canvas.height = Math.floor(window.innerHeight * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.imageSmoothingEnabled = false; // keep the pixel art crisp
+}
+window.addEventListener('resize', resize);
+
+// ---------- Collisions ----------
+// Circle-vs-circle collisions that exchange momentum according to mass.
+// `a` and `b` need x, y, vx, vy, radius and mass.
+function collide(a, b) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const minDist = a.radius + b.radius;
+  const distSq = dx * dx + dy * dy;
+  if (distSq >= minDist * minDist) return;
+
+  const dist = Math.sqrt(distSq) || 0.0001;
+  const nx = dx / dist; // points from a to b
+  const ny = dy / dist;
+
+  const invA = 1 / a.mass;
+  const invB = 1 / b.mass;
+  const invSum = invA + invB;
+
+  // Separate the pair, the lighter one moving further.
+  const overlap = minDist - dist;
+  a.x -= nx * overlap * (invA / invSum);
+  a.y -= ny * overlap * (invA / invSum);
+  b.x += nx * overlap * (invB / invSum);
+  b.y += ny * overlap * (invB / invSum);
+
+  // Exchange momentum only if they are moving towards each other.
+  const relVel = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+  if (relVel >= 0) return;
+
+  const impulse = (-(1 + BOUNCE) * relVel) / invSum;
+  a.vx -= impulse * invA * nx;
+  a.vy -= impulse * invA * ny;
+  b.vx += impulse * invB * nx;
+  b.vy += impulse * invB * ny;
+}
+
+function resolveCollisions() {
+  const shipBody = ship;
+  for (let pass = 0; pass < COLLISION_PASSES; pass++) {
+    for (let i = 0; i < asteroids.length; i++) {
+      const a = asteroids[i];
+      collide(shipBody, a);
+      for (let j = i + 1; j < asteroids.length; j++) {
+        collide(a, asteroids[j]);
+      }
+    }
+  }
+}
+
+// ---------- Weapons ----------
+// Fires one bolt, alternating between the left and right wing.
+function fireBolt() {
+  const dirX = Math.sin(ship.angle);   // direction the ship is facing
+  const dirY = -Math.cos(ship.angle);
+  const sideX = Math.cos(ship.angle);  // points out of the ship's right wing
+  const sideY = Math.sin(ship.angle);
+  const side = nextGunSide;
+  nextGunSide = -nextGunSide;
+  bolts.push({
+    x: ship.x + dirX * GUN_FORWARD_OFFSET + sideX * GUN_SIDE_OFFSET * side,
+    y: ship.y + dirY * GUN_FORWARD_OFFSET + sideY * GUN_SIDE_OFFSET * side,
+    vx: ship.vx + dirX * BOLT_SPEED,
+    vy: ship.vy + dirY * BOLT_SPEED,
+    age: 0,
+  });
+}
+
+// Where along the segment (x1, y1) -> (x2, y2) it first enters the circle at
+// (cx, cy) with radius r. Returns 0-1, or null if the segment misses.
+function segmentCircleHit(x1, y1, x2, y2, cx, cy, r) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const fx = x1 - cx;
+  const fy = y1 - cy;
+  const a = dx * dx + dy * dy;
+  const c = fx * fx + fy * fy - r * r;
+  if (c <= 0) return 0; // already inside
+  if (a === 0) return null;
+  const b = 2 * (fx * dx + fy * dy);
+  const disc = b * b - 4 * a * c;
+  if (disc < 0) return null;
+  const t = (-b - Math.sqrt(disc)) / (2 * a);
+  return t >= 0 && t <= 1 ? t : null;
+}
+
+// ---------- Mining ----------
+function damageAsteroid(a, amount) {
+  if (a.dead) return;
+  a.health -= amount;
+  if (a.health <= 0) breakAsteroid(a);
+}
+
+function breakAsteroid(a) {
+  a.dead = true;
+  const list = a.home.asteroids;
+  const index = list.indexOf(a);
+  if (index !== -1) list.splice(index, 1);
+
+  spawnDust(a);
+
+  spawnDebris(a);
+  if (RESOURCE_TYPES.includes(a.type)) spawnResources(a);
+}
+
+// Drops a random number of resources, more from heavier asteroids.
+function spawnResources(a) {
+  const min = Math.max(1, Math.round(a.mass * RESOURCE_DROP_PER_MASS[0]));
+  const max = Math.max(min, Math.round(a.mass * RESOURCE_DROP_PER_MASS[1]) + 1);
+  const count = min + Math.floor(Math.random() * (max - min + 1));
+  for (let i = 0; i < count; i++) {
+    const dir = Math.random() * Math.PI * 2;
+    const burst = 60 + Math.random() * 120; // a small push outwards that dies away
+    pickups.push({
+      type: a.type,
+      x: a.x + Math.cos(dir) * a.radius * 0.3,
+      y: a.y + Math.sin(dir) * a.radius * 0.3,
+      burstX: a.vx * 0.5 + Math.cos(dir) * burst,
+      burstY: a.vy * 0.5 + Math.sin(dir) * burst,
+      angle: Math.random() * Math.PI * 2,
+      spin: (Math.random() - 0.5) * 6,
+      floatTime: PICKUP_FLOAT_TIME[0] + Math.random() * (PICKUP_FLOAT_TIME[1] - PICKUP_FLOAT_TIME[0]),
+      phase: Math.random() * Math.PI * 2,
+      age: 0,
+    });
+  }
+}
+
+function updatePickups(dt) {
+  pickups = pickups.filter((p) => {
+    p.age += dt;
+    const dx = ship.x - p.x;
+    const dy = ship.y - p.y;
+    const dist = Math.hypot(dx, dy) || 0.0001;
+
+    if (dist < COLLECT_RADIUS) {
+      resources[p.type]++;
+      return false;
+    }
+    if (dist > PICKUP_CULL_DISTANCE) return false;
+
+    // At first the pickup just floats where the asteroid broke. After its float
+    // time it eases into heading for the ship, a little faster the closer it gets.
+    const ramp = Math.max(0, Math.min(1, (p.age - p.floatTime) / PICKUP_RAMP_TIME));
+    const pull = ramp * (PICKUP_DRIFT_SPEED + MAGNET_BOOST * Math.max(0, 1 - dist / MAGNET_RANGE));
+    const burstFade = Math.exp(-1.2 * p.age);
+    const bob = Math.sin(p.age * 2 + p.phase) * 14 * (1 - ramp); // gentle sideways wobble
+    p.x += (p.burstX * burstFade + (dx / dist) * pull + bob) * dt;
+    p.y += (p.burstY * burstFade + (dy / dist) * pull + Math.cos(p.age * 1.7 + p.phase) * 14 * (1 - ramp)) * dt;
+    p.angle += p.spin * dt;
+    return true;
+  });
+}
+
+// The asteroid splits into fragment sprites that fly outwards and fade away.
+function spawnDebris(a) {
+  const count = 6 + Math.round(a.scale * 3);
+  const startAngle = Math.random() * Math.PI * 2;
+  for (let k = 0; k < count; k++) {
+    // A couple of big pieces, then a mix of everything smaller.
+    const size = k < 2 ? k : 1 + Math.floor(Math.random() * (FRAGMENT_SIZES - 1));
+    const dir = startAngle + (k / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.7;
+    // Smaller pieces fly a little faster than big ones.
+    const speed = (DEBRIS_SPEED[0] + Math.random() * (DEBRIS_SPEED[1] - DEBRIS_SPEED[0])) * (0.8 + size * 0.08);
+    debris.push({
+      type: a.type,
+      size,
+      x: a.x + Math.cos(dir) * a.radius * 0.4,
+      y: a.y + Math.sin(dir) * a.radius * 0.4,
+      vx: a.vx * 0.6 + Math.cos(dir) * speed,
+      vy: a.vy * 0.6 + Math.sin(dir) * speed,
+      angle: Math.random() * Math.PI * 2,
+      spin: (Math.random() - 0.5) * 8,
+      scale: DEBRIS_SCALE * (0.8 + 0.2 * Math.sqrt(a.scale)),
+      life: DEBRIS_LIFE[0] + Math.random() * (DEBRIS_LIFE[1] - DEBRIS_LIFE[0]),
+      age: 0,
+    });
+  }
+}
+
+function updateDebris(dt) {
+  const slow = Math.max(0, 1 - 0.9 * dt);
+  debris = debris.filter((d) => {
+    d.age += dt;
+    d.x += d.vx * dt;
+    d.y += d.vy * dt;
+    d.vx *= slow;
+    d.vy *= slow;
+    d.angle += d.spin * dt;
+    return d.age < d.life;
+  });
+}
+
+function spawnDust(a) {
+  const colour = DUST_COLOURS[a.type] || DUST_COLOURS.stone;
+  const size = Math.sqrt(a.scale);
+
+  // Soft puffs that billow outwards and fade.
+  const puffs = Math.round(8 + a.scale * 8);
+  for (let i = 0; i < puffs; i++) {
+    const dir = Math.random() * Math.PI * 2;
+    const speed = 20 + Math.random() * 110;
+    const dist = Math.random() * a.radius * 0.6;
+    dust.push({
+      kind: 'puff', colour,
+      x: a.x + Math.cos(dir) * dist,
+      y: a.y + Math.sin(dir) * dist,
+      vx: a.vx * 0.5 + Math.cos(dir) * speed,
+      vy: a.vy * 0.5 + Math.sin(dir) * speed,
+      size: (7 + Math.random() * 10) * size,
+      life: 0.6 + Math.random() * 0.6,
+      age: 0,
+    });
+  }
+
+  // Small bright specks that shoot out faster.
+  const specks = Math.round(10 + a.scale * 8);
+  for (let i = 0; i < specks; i++) {
+    const dir = Math.random() * Math.PI * 2;
+    const speed = 60 + Math.random() * 220;
+    dust.push({
+      kind: 'speck', colour,
+      x: a.x, y: a.y,
+      vx: a.vx * 0.5 + Math.cos(dir) * speed,
+      vy: a.vy * 0.5 + Math.sin(dir) * speed,
+      size: 2 + Math.random() * 2,
+      life: 0.35 + Math.random() * 0.45,
+      age: 0,
+    });
+  }
+}
+
+function updateDust(dt) {
+  const slow = Math.max(0, 1 - 2.2 * dt);
+  dust = dust.filter((d) => {
+    d.age += dt;
+    d.x += d.vx * dt;
+    d.y += d.vy * dt;
+    d.vx *= slow;
+    d.vy *= slow;
+    return d.age < d.life;
+  });
+}
+
+// Distance along a ray (unit direction dx, dy) to the first point it enters a circle.
+function rayCircleHit(ox, oy, dx, dy, cx, cy, r) {
+  const fx = ox - cx;
+  const fy = oy - cy;
+  const b = fx * dx + fy * dy;
+  const c = fx * fx + fy * fy - r * r;
+  const disc = b * b - c;
+  if (disc < 0) return null;
+  const t = -b - Math.sqrt(disc);
+  return t >= 0 ? t : (c <= 0 ? 0 : null);
+}
+
+function updateMiningLaser(dt) {
+  beam.active = weapon === 'mining' && firing();
+  beam.hit = null;
+  if (!beam.active) return;
+
+  const dirX = Math.sin(ship.angle);
+  const dirY = -Math.cos(ship.angle);
+  beam.x0 = ship.x + dirX * MINING_ORIGIN_OFFSET;
+  beam.y0 = ship.y + dirY * MINING_ORIGIN_OFFSET;
+
+  // The beam stops at the nearest asteroid in its path.
+  let reach = MINING_RANGE;
+  for (const a of asteroids) {
+    if (a.dead) continue;
+    const t = rayCircleHit(beam.x0, beam.y0, dirX, dirY, a.x, a.y, a.radius);
+    if (t !== null && t < reach) {
+      reach = t;
+      beam.hit = a;
+    }
+  }
+  beam.x1 = beam.x0 + dirX * reach;
+  beam.y1 = beam.y0 + dirY * reach;
+
+  if (beam.hit) {
+    const target = beam.hit;
+    // Sparks of the rock's colour fly back off the contact point.
+    if (Math.random() < dt * 60) {
+      const colour = DUST_COLOURS[target.type] || DUST_COLOURS.stone;
+      const dir = Math.atan2(-dirY, -dirX) + (Math.random() - 0.5) * 2.2;
+      const speed = 80 + Math.random() * 160;
+      dust.push({
+        kind: 'speck', colour,
+        x: beam.x1, y: beam.y1,
+        vx: target.vx * 0.5 + Math.cos(dir) * speed,
+        vy: target.vy * 0.5 + Math.sin(dir) * speed,
+        size: 2 + Math.random() * 2,
+        life: 0.2 + Math.random() * 0.25,
+        age: 0,
+      });
+    }
+    damageAsteroid(target, MINING_DPS * dt);
+  }
+}
+
+function updateBolts(dt) {
+  fireCooldown = Math.max(0, fireCooldown - dt);
+  if (weapon === 'bolts' && firing() && fireCooldown === 0) {
+    fireBolt();
+    fireCooldown = FIRE_INTERVAL;
+  }
+
+  bolts = bolts.filter((b) => {
+    b.age += dt;
+    if (b.age > BOLT_LIFETIME) return false;
+
+    const prevX = b.x;
+    const prevY = b.y;
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+
+    // Bolts stop when they hit an asteroid (checked along the path travelled
+    // this frame so fast bolts can't skip through).
+    for (const a of asteroids) {
+      if (a.dead) continue;
+      const t = segmentCircleHit(prevX, prevY, b.x, b.y, a.x, a.y, a.radius + BOLT_RADIUS);
+      if (t === null) continue;
+
+      // Snap the bolt's head to the asteroid's surface and start the squish.
+      const hitX = prevX + (b.x - prevX) * t - a.x;
+      const hitY = prevY + (b.y - prevY) * t - a.y;
+      const len = Math.hypot(hitX, hitY) || 1;
+      impacts.push({
+        asteroid: a,
+        ox: (hitX / len) * a.radius * 1.05, // offset from the asteroid's centre,
+        oy: (hitY / len) * a.radius * 1.05, // so the effect moves with the rock
+        angle: Math.atan2(b.vy, b.vx),
+        frame: Math.floor(b.age / BOLT_FRAME_TIME) % BOLT_FRAMES,
+        age: 0,
+      });
+      damageAsteroid(a, BOLT_DAMAGE);
+      return false;
+    }
+    return true;
+  });
+
+  impacts = impacts.filter((i) => (i.age += dt) < IMPACT_TIME);
+}
+
+// ---------- Update ----------
+function update(dt) {
+  time += dt;
+
+  if (left()) ship.angle -= ROTATE_SPEED * dt;
+  if (right()) ship.angle += ROTATE_SPEED * dt;
+
+  if (thrusting()) {
+    ship.vx += Math.sin(ship.angle) * THRUST * dt;
+    ship.vy -= Math.cos(ship.angle) * THRUST * dt;
+  }
+
+  const damping = Math.max(0, 1 - DRAG * dt);
+  ship.vx *= damping;
+  ship.vy *= damping;
+
+  const speed = Math.hypot(ship.vx, ship.vy);
+  if (speed > MAX_SPEED) {
+    ship.vx *= MAX_SPEED / speed;
+    ship.vy *= MAX_SPEED / speed;
+  }
+
+  ship.x += ship.vx * dt;
+  ship.y += ship.vy * dt;
+  for (const a of asteroids) {
+    a.x += a.vx * dt;
+    a.y += a.vy * dt;
+  }
+
+  resolveCollisions();
+  updateChunks();
+  updateBolts(dt);
+  updateMiningLaser(dt);
+  updateDust(dt);
+  updateDebris(dt);
+  updatePickups(dt);
+}
+
+// ---------- Draw ----------
+function drawSprite(img, x, y, scale, angle) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  const w = img.width * scale;
+  const h = img.height * scale;
+  ctx.drawImage(img, -w / 2, -h / 2, w, h);
+  ctx.restore();
+}
+
+function drawHealthBars(camX, camY) {
+  for (const a of asteroids) {
+    if (a.dead) continue;
+    if (!SHOW_FULL_HEALTH_BARS && a.health >= a.maxHealth) continue;
+
+    const x = a.x - camX;
+    const y = a.y - camY;
+    const margin = a.radius * 1.5;
+    if (x < -margin || x > window.innerWidth + margin ||
+        y < -margin || y > window.innerHeight + margin) continue;
+
+    const fraction = Math.max(0, a.health / a.maxHealth);
+    const width = Math.max(HEALTH_BAR_MIN_WIDTH, a.radius * 1.8);
+    const left = Math.round(x - width / 2);
+    const top = Math.round(y - a.radius - HEALTH_BAR_GAP - HEALTH_BAR_HEIGHT);
+
+    // Dark backing with a thin border, then the coloured fill (green -> red).
+    ctx.fillStyle = 'rgba(5, 4, 10, 0.75)';
+    ctx.fillRect(left - 1, top - 1, width + 2, HEALTH_BAR_HEIGHT + 2);
+    ctx.fillStyle = 'hsl(' + Math.round(fraction * 120) + ', 85%, 55%)';
+    ctx.fillRect(left, top, Math.round(width * fraction), HEALTH_BAR_HEIGHT);
+  }
+}
+
+function drawDebris(camX, camY) {
+  for (const d of debris) {
+    const p = d.age / d.life;
+    const fade = p < DEBRIS_FADE_START ? 1 : 1 - (p - DEBRIS_FADE_START) / (1 - DEBRIS_FADE_START);
+    ctx.globalAlpha = Math.max(0, fade);
+    drawSprite(images.fragments[d.type][d.size], d.x - camX, d.y - camY, d.scale, d.angle);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawMiningBeam(camX, camY) {
+  if (!beam.active) return;
+  const x0 = beam.x0 - camX;
+  const y0 = beam.y0 - camY;
+  const x1 = beam.x1 - camX;
+  const y1 = beam.y1 - camY;
+  const flicker = 1 + 0.15 * Math.sin(time * 45) + 0.1 * Math.sin(time * 77);
+  const fadeEnd = beam.hit ? 1 : 0; // a beam hitting nothing fades out at its tip
+
+  const gradient = ctx.createLinearGradient(x0, y0, x1, y1);
+  gradient.addColorStop(0, 'rgba(' + MINING_COLOUR + ', 1)');
+  gradient.addColorStop(1, 'rgba(' + MINING_COLOUR + ', ' + (fadeEnd ? 1 : 0.1) + ')');
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.lineCap = 'round';
+
+  // Soft outer glow, then the main beam, then a white-hot core.
+  ctx.globalAlpha = 0.22;
+  ctx.strokeStyle = gradient;
+  ctx.lineWidth = MINING_BEAM_WIDTH * 3.2 * flicker;
+  ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+
+  ctx.globalAlpha = 0.7;
+  ctx.lineWidth = MINING_BEAM_WIDTH * flicker;
+  ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+
+  ctx.globalAlpha = 0.95;
+  ctx.strokeStyle = 'rgba(235, 255, 245, ' + (fadeEnd ? 1 : 0.5) + ')';
+  ctx.lineWidth = MINING_BEAM_WIDTH * 0.35;
+  ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+
+  // A bright flare where the beam is cutting into the rock.
+  if (beam.hit) {
+    const r = MINING_BEAM_WIDTH * 1.8 * flicker;
+    const glow = ctx.createRadialGradient(x1, y1, 0, x1, y1, r * 2);
+    glow.addColorStop(0, 'rgba(255, 255, 255, 0.95)');
+    glow.addColorStop(0.35, 'rgba(' + MINING_COLOUR + ', 0.6)');
+    glow.addColorStop(1, 'rgba(' + MINING_COLOUR + ', 0)');
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc(x1, y1, r * 2, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawPickups(camX, camY) {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  for (const p of pickups) {
+    const x = p.x - camX;
+    const y = p.y - camY;
+    if (x < -40 || x > w + 40 || y < -40 || y > h + 40) continue;
+    drawSprite(images.fragments[p.type][PICKUP_ART_SIZE], x, y, PICKUP_SCALE, p.angle);
+  }
+}
+
+// Resource counter in the top-right corner.
+function drawHud() {
+  const rowH = 34;
+  const panelW = 104;
+  const panelH = RESOURCE_TYPES.length * rowH + 12;
+  const left = window.innerWidth - HUD_MARGIN - panelW;
+  const top = HUD_MARGIN;
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(5, 4, 10, 0.65)';
+  ctx.fillRect(left, top, panelW, panelH);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.15)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(left + 0.5, top + 0.5, panelW - 1, panelH - 1);
+
+  ctx.font = 'bold 20px ui-monospace, Menlo, Consolas, monospace';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  RESOURCE_TYPES.forEach((type, i) => {
+    const cy = top + 6 + rowH * i + rowH / 2;
+    drawSprite(images.fragments[type][1], left + 24, cy, 1.8, 0);
+    ctx.fillStyle = '#e8f0ff';
+    ctx.fillText(String(resources[type]), left + panelW - 12, cy + 1);
+  });
+  ctx.restore();
+}
+
+// Shows which weapon is selected (keys 1 and 2) along the bottom of the screen.
+function drawWeaponSelector() {
+  const options = [['bolts', '1', 'BOLTS'], ['mining', '2', 'MINING LASER']];
+  const boxW = 150;
+  const boxH = 32;
+  const gap = 8;
+  const totalW = options.length * boxW + (options.length - 1) * gap;
+  const top = window.innerHeight - HUD_MARGIN - boxH;
+
+  ctx.save();
+  ctx.font = 'bold 13px ui-monospace, Menlo, Consolas, monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  options.forEach(([name, key, label], i) => {
+    const left = Math.round((window.innerWidth - totalW) / 2 + i * (boxW + gap));
+    const active = weapon === name;
+    ctx.fillStyle = active ? 'rgba(40, 70, 110, 0.75)' : 'rgba(5, 4, 10, 0.6)';
+    ctx.fillRect(left, top, boxW, boxH);
+    ctx.strokeStyle = active ? 'rgba(140, 200, 255, 0.9)' : 'rgba(255, 255, 255, 0.15)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(left + 0.5, top + 0.5, boxW - 1, boxH - 1);
+    ctx.fillStyle = active ? '#ffffff' : 'rgba(232, 240, 255, 0.55)';
+    ctx.fillText('[' + key + '] ' + label, left + boxW / 2, top + boxH / 2 + 1);
+  });
+  ctx.restore();
+}
+
+function drawDust(camX, camY) {
+  for (const d of dust) {
+    const p = d.age / d.life;
+    const x = d.x - camX;
+    const y = d.y - camY;
+    if (d.kind === 'puff') {
+      ctx.fillStyle = 'rgba(' + d.colour + ', ' + (0.5 * (1 - p)).toFixed(3) + ')';
+      ctx.beginPath();
+      ctx.arc(x, y, d.size * (1 + p * 1.2), 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = 'rgba(' + d.colour + ', ' + (1 - p).toFixed(3) + ')';
+      ctx.fillRect(x - d.size / 2, y - d.size / 2, d.size, d.size);
+    }
+  }
+}
+
+function drawBolts(camX, camY) {
+  const sheet = images.bolt;
+  const frameW = sheet.width / BOLT_FRAMES;
+  const frameH = sheet.height;
+  const w = frameW * BOLT_SCALE;
+  const h = frameH * BOLT_SCALE;
+
+  ctx.save();
+  ctx.imageSmoothingEnabled = true; // the bolt is scaled down a lot, so smooth it
+  for (const b of bolts) {
+    const frame = Math.floor(b.age / BOLT_FRAME_TIME) % BOLT_FRAMES;
+    const fade = Math.min(1, (BOLT_LIFETIME - b.age) / 0.2);
+    ctx.save();
+    ctx.globalAlpha = fade;
+    ctx.translate(b.x - camX, b.y - camY);
+    ctx.rotate(Math.atan2(b.vy, b.vx)); // the sprite points right
+    // Centre the sprite so its bright head sits at the bolt's position.
+    ctx.drawImage(sheet, frame * frameW, 0, frameW, frameH, -w * 0.8, -h / 2, w, h);
+    ctx.restore();
+  }
+
+  // Bolts that have hit something: flatten against the surface and spread out.
+  ctx.globalCompositeOperation = 'lighter'; // adds a bright flash
+  for (const i of impacts) {
+    const p = i.age / IMPACT_TIME;
+    const ease = 1 - Math.pow(1 - p, 3); // fast squash, then settles
+    ctx.save();
+    ctx.globalAlpha = 1 - p * p;
+    ctx.translate(i.asteroid.x + i.ox - camX, i.asteroid.y + i.oy - camY);
+    ctx.rotate(i.angle);
+    ctx.scale(1 - IMPACT_FLATTEN * ease, 1 + IMPACT_SPREAD * ease);
+    // The bolt's head is at the origin, so it compresses towards the surface.
+    ctx.drawImage(sheet, i.frame * frameW, 0, frameW, frameH, -w * 0.8, -h / 2, w, h);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function draw() {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+
+  ctx.fillStyle = '#05040a';
+  ctx.fillRect(0, 0, w, h);
+
+  // The camera is locked to the ship, which stays in the centre of the screen.
+  const camX = ship.x - w / 2;
+  const camY = ship.y - h / 2;
+
+  for (const a of asteroids) {
+    const sx = a.x - camX;
+    const sy = a.y - camY;
+    const margin = a.radius * 1.5;
+    if (sx < -margin || sx > w + margin || sy < -margin || sy > h + margin) continue;
+    drawSprite(images[a.type], sx, sy, a.scale, a.angle + a.spin * time);
+  }
+
+  drawDebris(camX, camY);
+  drawPickups(camX, camY);
+  drawDust(camX, camY);
+  drawHealthBars(camX, camY);
+  drawBolts(camX, camY);
+  drawMiningBeam(camX, camY);
+
+  const shipImg = thrusting() ? images.shipThrust : images.shipIdle;
+  drawSprite(shipImg, w / 2, h / 2, SHIP_SCALE, ship.angle);
+
+  drawHud();
+  drawWeaponSelector();
+}
+
+// ---------- Main loop ----------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+
+async function start() {
+  resize();
+  ship.radius = SHIP_RADIUS;
+  ship.mass = SHIP_MASS;
+  updateChunks();
+  const entries = Object.entries(ASSET_PATHS);
+  const loaded = await Promise.all(entries.map(([, src]) => loadImage(src)));
+  entries.forEach(([name], i) => { images[name] = loaded[i]; });
+
+  // Fragment art: Assets/Asteroids/Fragments/<type>/<type>_01.svg ... _06.svg
+  images.fragments = {};
+  await Promise.all(ASTEROID_TYPES.map(async (type) => {
+    const files = [];
+    for (let n = 1; n <= FRAGMENT_SIZES; n++) {
+      files.push(loadImage('Assets/Asteroids/Fragments/' + type + '/' + type + '_' + String(n).padStart(2, '0') + '.svg'));
+    }
+    images.fragments[type] = await Promise.all(files);
+  }));
+  last = performance.now();
+  requestAnimationFrame(frame);
+}
+
+start().catch((err) => {
+  console.error(err);
+  document.body.insertAdjacentText('beforeend', String(err));
+});
