@@ -977,6 +977,7 @@ function damageEnemy(e, amount) {
   }
   if (e.health <= 0) {
     e.dead = true;
+    playSoundAt('ship_explosion', e.x, e.y);
     spawnExplosion(e.x, e.y, ENEMY_HULL_PALETTE, 0.8);
   }
 }
