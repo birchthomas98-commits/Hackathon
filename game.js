@@ -317,12 +317,13 @@ canvas.addEventListener('pointerdown', (e) => {
   if (inRect(uiButtons.open, x, y) || uiButtons.sell.some((r) => inRect(r, x, y))) playSound('ui_click');
 });
 
+let gameState = 'title'; // 'title' until Play is pressed, then 'playing'
 let weapon = 'bolts'; // 'bolts' or 'mining'
 window.addEventListener('keydown', (e) => {
   if (e.code === 'Digit1' || e.code === 'Numpad1') weapon = 'bolts';
   if (e.code === 'Digit2' || e.code === 'Numpad2') weapon = 'mining';
   // TEMPORARY test key: press H to damage the ship. Remove once collisions and enemies do this.
-  if (e.code === 'KeyH' && !e.repeat) damageShip(TEST_KEY_DAMAGE);
+  if (e.code === 'KeyH' && !e.repeat && gameState === 'playing') damageShip(TEST_KEY_DAMAGE);
 });
 
 const left = () => !ship.dead && (keys.has('KeyA') || keys.has('ArrowLeft'));
@@ -1865,16 +1866,117 @@ function draw() {
   drawMiningBeam(camX, camY);
   drawExplosion(camX, camY);
 
-  if (!ship.dead) {
+  if (gameState === 'playing' && !ship.dead) {
     drawThrusterFlames(w / 2, h / 2); // drawn first so the ship covers the flames' base
     drawShip(w / 2, h / 2);
     drawShieldEffect(w / 2, h / 2);
   }
 
-  drawStationPrompts(camX, camY);
-  drawHud();
-  drawStatusBars();
-  drawWeaponSelector();
+  if (gameState === 'playing') {
+    drawStationPrompts(camX, camY);
+    drawHud();
+    drawStatusBars();
+    drawWeaponSelector();
+  }
+}
+
+// ---------- Title screen ----------
+// Before Play is pressed the real asteroid field and a station drift slowly behind the title.
+const TITLE_DRIFT_SPEED = 38; // pixels per second
+
+function updateTitle(dt) {
+  time += dt;
+  ship.x += TITLE_DRIFT_SPEED * dt;
+  ship.y -= TITLE_DRIFT_SPEED * 0.12 * dt;
+  updateChunks();
+}
+
+function startGame() {
+  if (gameState !== 'title') return;
+  gameState = 'playing';
+  startAudio();
+  Object.assign(ship, { x: 0, y: 0, vx: 0, vy: 0, angle: 0, angVel: 0 });
+  keys.clear();
+  enemySpawnTimer = ENEMY_FIRST_SPAWN;
+  updateChunks();
+  last = performance.now();
+  if (titleScreen) {
+    titleScreen.style.opacity = '0';
+    setTimeout(() => { titleScreen.style.display = 'none'; }, 450);
+  }
+}
+
+let titleScreen = null;
+function createTitleScreen() {
+  const font = 'ui-monospace, Menlo, Consolas, "Courier New", monospace';
+  const style = document.createElement('style');
+  style.textContent = `
+    @keyframes title-blink { 0%, 55% { opacity: 1; } 56%, 100% { opacity: 0.35; } }
+    @keyframes title-glow { 0%, 100% { text-shadow: 4px 4px 0 #5a2208, 8px 8px 0 #05040a, 0 0 24px rgba(255,140,50,0.35); }
+                            50% { text-shadow: 4px 4px 0 #5a2208, 8px 8px 0 #05040a, 0 0 38px rgba(255,140,50,0.7); } }
+    .title-key { display: inline-block; min-width: 26px; padding: 3px 7px; margin: 0 2px; border: 2px solid #8a93a6;
+                 border-bottom-width: 4px; background: #1c2230; color: #e8f0ff; font-size: 13px; text-align: center; }
+  `;
+  document.head.appendChild(style);
+
+  const overlay = document.createElement('div');
+  Object.assign(overlay.style, {
+    position: 'fixed', inset: '0', zIndex: '30', display: 'flex', flexDirection: 'column',
+    alignItems: 'center', justifyContent: 'center', gap: '22px', fontFamily: font, textAlign: 'center',
+    background: 'radial-gradient(ellipse at centre, rgba(5,4,10,0.35) 0%, rgba(5,4,10,0.8) 100%)',
+    transition: 'opacity 0.45s', userSelect: 'none',
+  });
+
+  // CRT scanlines across the whole screen.
+  const scan = document.createElement('div');
+  Object.assign(scan.style, {
+    position: 'absolute', inset: '0', pointerEvents: 'none',
+    background: 'repeating-linear-gradient(to bottom, rgba(0,0,0,0) 0, rgba(0,0,0,0) 2px, rgba(0,0,0,0.22) 3px, rgba(0,0,0,0) 4px)',
+  });
+
+  const top = document.createElement('div');
+  top.textContent = '\u2605  1 PLAYER  \u2605';
+  Object.assign(top.style, { color: '#8cc8ff', fontSize: '15px', letterSpacing: '0.4em', animation: 'title-blink 1.6s steps(1) infinite' });
+
+  const title = document.createElement('div');
+  title.innerHTML = 'ASTEROID<br>MINER';
+  Object.assign(title.style, {
+    fontSize: 'clamp(48px, 11vw, 120px)', fontWeight: '900', lineHeight: '0.95', letterSpacing: '0.08em',
+    color: '#ffa63c', animation: 'title-glow 3s ease-in-out infinite',
+  });
+
+  const tagline = document.createElement('div');
+  tagline.textContent = 'FLY.  MINE.  SURVIVE.';
+  Object.assign(tagline.style, { color: '#8cc8ff', fontSize: '20px', letterSpacing: '0.35em' });
+
+  const play = document.createElement('button');
+  play.textContent = '\u25B6  PLAY';
+  const idle = { background: '#c8501e', color: '#fff3e0', borderColor: '#ffd9a0' };
+  const hover = { background: '#ff7a2e', color: '#ffffff', borderColor: '#ffffff' };
+  Object.assign(play.style, {
+    marginTop: '10px', padding: '16px 56px', fontFamily: font, fontSize: '30px', fontWeight: 'bold',
+    letterSpacing: '0.2em', border: '4px solid', cursor: 'pointer', boxShadow: '6px 6px 0 #05040a', ...idle,
+  });
+  play.addEventListener('mouseenter', () => Object.assign(play.style, hover));
+  play.addEventListener('mouseleave', () => Object.assign(play.style, idle));
+  play.addEventListener('click', startGame);
+
+  const hint = document.createElement('div');
+  hint.innerHTML =
+    '<span class="title-key">W</span><span class="title-key">S</span> thrust / reverse &nbsp;&nbsp;' +
+    '<span class="title-key">A</span><span class="title-key">D</span> turn &nbsp;&nbsp;' +
+    '<span class="title-key">SPACE</span> fire &nbsp;&nbsp;' +
+    '<span class="title-key">1</span><span class="title-key">2</span> weapons';
+  Object.assign(hint.style, { color: '#9aa4b8', fontSize: '14px', lineHeight: '2.2', maxWidth: '90vw' });
+
+  const enter = document.createElement('div');
+  enter.textContent = 'PRESS ENTER OR CLICK PLAY';
+  Object.assign(enter.style, { color: '#6c7690', fontSize: '12px', letterSpacing: '0.3em', animation: 'title-blink 1.6s steps(1) infinite' });
+
+  overlay.append(scan, top, title, tagline, play, hint, enter);
+  document.body.appendChild(overlay);
+  window.addEventListener('keydown', (e) => { if (e.code === 'Enter' && gameState === 'title') startGame(); });
+  return overlay;
 }
 
 // ---------- Main loop ----------
@@ -1882,7 +1984,8 @@ let last = performance.now();
 function frame(now) {
   const dt = Math.min((now - last) / 1000, 0.05);
   last = now;
-  update(dt);
+  if (gameState === 'playing') update(dt);
+  else updateTitle(dt);
   draw();
   requestAnimationFrame(frame);
 }
@@ -1905,6 +2008,14 @@ async function start() {
     }
     images.fragments[type] = await Promise.all(files);
   }));
+  // Open on a station so the title screen has something to look at.
+  const stations = stationsNear(0, 0).sort((a, b) => Math.hypot(a.x, a.y) - Math.hypot(b.x, b.y));
+  if (stations.length) {
+    ship.x = stations[0].x - 650;
+    ship.y = stations[0].y + 120;
+    updateChunks();
+  }
+  titleScreen = createTitleScreen();
   last = performance.now();
   requestAnimationFrame(frame);
 }
