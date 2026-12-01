@@ -150,7 +150,9 @@ const ENEMY_BOLT_DAMAGE = 8;
 const ENEMY_BOLT_RADIUS = 7;
 const ENEMY_GUN_SIDE = 27 * ENEMY_SCALE;     // the two wing guns
 const ENEMY_GUN_FORWARD = 18 * ENEMY_SCALE;
-const ENEMY_MAX_NEARBY = 2;        // how many are allowed near you at once
+const ENEMY_MAX_NEARBY = 2;        // how many are allowed near you at once when carrying no resources
+const ENEMY_RESOURCES_PER_EXTRA = 10; // one more is allowed for every this many resources you're carrying
+const ENEMY_MAX_NEARBY_CAP = 8;    // the most that will ever be allowed near you
 const ENEMY_NEARBY_RANGE = 2200;
 const ENEMY_SPAWN_INTERVAL = 6;    // seconds between spawn checks
 const ENEMY_FIRST_SPAWN = 3;       // seconds until the first one appears
@@ -308,13 +310,21 @@ function updateAudio() {
 }
 
 // Clicks on the Open and Sell resources buttons make a click sound (they do nothing else yet).
-const uiButtons = { open: null, sell: [] }; // screen rectangles, refreshed every frame
+const uiButtons = { open: null, sell: [], warp: null }; // screen rectangles, refreshed every frame
 function inRect(r, x, y) { return r && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h; }
 canvas.addEventListener('pointerdown', (e) => {
   const rect = canvas.getBoundingClientRect();
   const x = e.clientX - rect.left;
   const y = e.clientY - rect.top;
-  if (inRect(uiButtons.open, x, y) || uiButtons.sell.some((r) => inRect(r, x, y))) playSound('ui_click');
+  if (gameState !== 'playing') return;
+  if (uiButtons.sell.some((r) => inRect(r, x, y))) {
+    playSound('ui_click');
+    openStationPanel();
+  } else if (inRect(uiButtons.open, x, y)) {
+    playSound('ui_click');
+  } else if (inRect(uiButtons.warp, x, y)) {
+    warpToStation();
+  }
 });
 
 let gameState = 'title'; // 'title' until Play is pressed, then 'playing'
@@ -380,6 +390,27 @@ function stationsInRegion(rx, ry) {
 }
 
 const STATION_SELL_RANGE = 450;     // how close the ship must be for the sell button to appear
+
+// The closest station to a point that is further than `minDistance` away.
+function nearestStation(x, y, minDistance = 0) {
+  const rx = Math.floor(x / STATION_REGION_SIZE);
+  const ry = Math.floor(y / STATION_REGION_SIZE);
+  for (let radius = 1; radius <= 6; radius++) {
+    let best = null;
+    let bestDist = Infinity;
+    for (let j = -radius; j <= radius; j++) {
+      for (let i = -radius; i <= radius; i++) {
+        for (const st of stationsInRegion(rx + i, ry + j)) {
+          const d = Math.hypot(st.x - x, st.y - y);
+          if (d > minDistance && d < bestDist) { best = st; bestDist = d; }
+        }
+      }
+    }
+    // Regions further out can't hold anything closer than this once the search square is big enough.
+    if (best && bestDist <= radius * STATION_REGION_SIZE) return best;
+  }
+  return null;
+}
 
 // Stations in the regions around a world position.
 function stationsNear(x, y) {
@@ -449,11 +480,90 @@ function updateChunks() {
   for (const chunk of chunks.values()) asteroids.push(...chunk.asteroids);
 }
 
+// ---------- Trading and upgrades ----------
+// Resources are sold at stations for credits, and credits buy upgrades. Every upgrade
+// has levels 1-5. All the numbers below can be tuned.
+const RESOURCE_PRICES = { copper: 8, crystal: 15, gold: 25 }; // credits per unit
+const UPGRADE_MAX_LEVEL = 5;
+const UPGRADE_COSTS = [100, 220, 400, 650, 1000];             // cost of levels 1 to 5
+
+const upgrades = {
+  damage: 0, fireRate: 0, mining: 0, shield: 0, recharge: 0, hull: 0, thrusters: 0, turning: 0, magnet: 0,
+};
+const lvl = (id) => upgrades[id];
+
+// The effective stats, used everywhere in place of the base constants.
+const boltDamage = () => BOLT_DAMAGE * (1 + 0.2 * lvl('damage'));
+const fireInterval = () => FIRE_INTERVAL * (1 - 0.1 * lvl('fireRate'));
+const miningDps = () => MINING_DPS * (1 + 0.2 * lvl('mining'));
+const maxShield = () => SHIP_MAX_SHIELD + 20 * lvl('shield');
+const shieldRegenRate = () => SHIELD_REGEN_RATE * (1 + 0.3 * lvl('recharge'));
+const shieldRegenDelay = () => SHIELD_REGEN_DELAY - 0.3 * lvl('recharge');
+const maxHealth = () => SHIP_MAX_HEALTH + 20 * lvl('hull');
+const thrustPower = () => THRUST * (1 + 0.1 * lvl('thrusters'));
+const reverseThrustPower = () => REVERSE_THRUST * (1 + 0.1 * lvl('thrusters'));
+const maxSpeed = () => MAX_SPEED * (1 + 0.06 * lvl('thrusters'));
+const turnAccel = () => TURN_ACCEL * (1 + 0.1 * lvl('turning'));
+const magnetRange = () => MAGNET_RANGE * (1 + 0.3 * lvl('magnet'));
+const collectRadius = () => COLLECT_RADIUS * (1 + 0.1 * lvl('magnet'));
+
+// `show(level)` describes the stat at that level, so the panel can show "now -> next".
+const UPGRADE_LIST = [
+  { id: 'damage', name: 'Pulse Cannon damage', show: (l) => (BOLT_DAMAGE * (1 + 0.2 * l)).toFixed(0) + ' per bolt' },
+  { id: 'fireRate', name: 'Fire rate', show: (l) => (1 / (FIRE_INTERVAL * (1 - 0.1 * l))).toFixed(1) + ' shots/s' },
+  { id: 'mining', name: 'Mining Laser power', show: (l) => (MINING_DPS * (1 + 0.2 * l)).toFixed(0) + ' dmg/s' },
+  { id: 'shield', name: 'Shield strength', show: (l) => (SHIP_MAX_SHIELD + 20 * l) + ' shield' },
+  { id: 'recharge', name: 'Shield recharge', show: (l) => (SHIELD_REGEN_RATE * (1 + 0.3 * l)).toFixed(0) + '/s after ' + (SHIELD_REGEN_DELAY - 0.3 * l).toFixed(1) + 's' },
+  { id: 'hull', name: 'Hull armour', show: (l) => (SHIP_MAX_HEALTH + 20 * l) + ' hull' },
+  { id: 'thrusters', name: 'Thruster power', show: (l) => '+' + (l * 10) + '% thrust, +' + (l * 6) + '% top speed' },
+  { id: 'turning', name: 'Turning speed', show: (l) => '+' + (l * 10) + '% turn power' },
+  { id: 'magnet', name: 'Resource magnet', show: (l) => (MAGNET_RANGE * (1 + 0.3 * l)).toFixed(0) + 'px pull range' },
+];
+
+function sellResource(type, amount) {
+  const n = Math.min(amount, resources[type]);
+  if (n <= 0) return;
+  resources[type] -= n;
+  credits += n * RESOURCE_PRICES[type];
+}
+
+function sellEverything() {
+  for (const type of Object.keys(RESOURCE_PRICES)) sellResource(type, resources[type]);
+}
+
+const REPAIR_COST_PER_POINT = 2; // credits for each missing point of hull
+
+function repairCost() {
+  return Math.ceil(Math.max(0, maxHealth() - ship.health) * REPAIR_COST_PER_POINT);
+}
+
+// One click restores the hull completely, for a price based on the damage.
+function repairHull() {
+  const cost = repairCost();
+  if (cost <= 0 || credits < cost) return false;
+  credits -= cost;
+  ship.health = maxHealth();
+  return true;
+}
+
+function buyUpgrade(id) {
+  const level = upgrades[id];
+  if (level >= UPGRADE_MAX_LEVEL) return false;
+  const cost = UPGRADE_COSTS[level];
+  if (credits < cost) return false;
+  credits -= cost;
+  upgrades[id]++;
+  // A stronger shield or hull arrives full of the extra points.
+  if (id === 'shield') ship.shield += 20;
+  if (id === 'hull') ship.health += 20;
+  return true;
+}
+
 // ---------- State ----------
 const ship = {
   x: 0, y: 0, vx: 0, vy: 0, angle: 0, angVel: 0, // angle 0 = pointing up
-  health: SHIP_MAX_HEALTH,
-  shield: SHIP_MAX_SHIELD,
+  health: maxHealth(),
+  shield: maxShield(),
   shieldCooldown: 0, // seconds until the shield starts recharging again
   dead: false,       // true from the moment the hull hits 0 until you respawn
   deadTime: 0,       // seconds since the ship was destroyed
@@ -611,7 +721,7 @@ function damageShip(amount, angle = Math.random() * Math.PI * 2) {
   ship.health = Math.max(0, ship.health - (amount - absorbed));
   if (absorbed > 0) playSound('shield_hit');
   if (amount - absorbed > 0) playSound('hull_hit_collision_thud');
-  ship.shieldCooldown = SHIELD_REGEN_DELAY; // being hit pauses the recharge
+  ship.shieldCooldown = shieldRegenDelay(); // being hit pauses the recharge
 
   if (ship.health <= 0) destroyShip();
 }
@@ -736,7 +846,7 @@ function createGameOverScreen() {
 function respawn() {
   Object.assign(ship, {
     x: 0, y: 0, vx: 0, vy: 0, angle: 0, angVel: 0,
-    health: SHIP_MAX_HEALTH, shield: SHIP_MAX_SHIELD, shieldCooldown: 0,
+    health: maxHealth(), shield: maxShield(), shieldCooldown: 0,
     dead: false, deadTime: 0,
   });
   shieldHits = [];
@@ -764,8 +874,8 @@ function updateShipStatus(dt) {
 
   if (ship.shieldCooldown > 0) {
     ship.shieldCooldown = Math.max(0, ship.shieldCooldown - dt);
-  } else if (ship.shield < SHIP_MAX_SHIELD) {
-    ship.shield = Math.min(SHIP_MAX_SHIELD, ship.shield + SHIELD_REGEN_RATE * dt);
+  } else if (ship.shield < maxShield()) {
+    ship.shield = Math.min(maxShield(), ship.shield + shieldRegenRate() * dt);
   }
 }
 
@@ -797,13 +907,19 @@ function spawnEnemy() {
   });
 }
 
+// The more resources you carry, the more alien ships come for them. Selling brings it back down.
+function enemyLimit() {
+  const carried = resources.copper + resources.gold + resources.crystal;
+  return Math.min(ENEMY_MAX_NEARBY_CAP, ENEMY_MAX_NEARBY + Math.floor(carried / ENEMY_RESOURCES_PER_EXTRA));
+}
+
 function updateEnemies(dt) {
   enemySpawnTimer -= dt;
   if (enemySpawnTimer <= 0) {
     enemySpawnTimer = ENEMY_SPAWN_INTERVAL;
     if (!ship.dead) {
       const nearby = enemies.filter((e) => Math.hypot(e.x - ship.x, e.y - ship.y) < ENEMY_NEARBY_RANGE).length;
-      if (nearby < ENEMY_MAX_NEARBY) spawnEnemy();
+      if (nearby < enemyLimit()) spawnEnemy();
     }
   }
 
@@ -1033,7 +1149,7 @@ function updatePickups(dt) {
     const dy = ship.y - p.y;
     const dist = Math.hypot(dx, dy) || 0.0001;
 
-    if (dist < COLLECT_RADIUS && !ship.dead) {
+    if (dist < collectRadius() && !ship.dead) {
       resources[p.type]++;
       playSound('resource_pickup');
       return false;
@@ -1043,7 +1159,7 @@ function updatePickups(dt) {
     // At first the pickup just floats where the asteroid broke. After its float
     // time it eases into heading for the ship, a little faster the closer it gets.
     const ramp = Math.max(0, Math.min(1, (p.age - p.floatTime) / PICKUP_RAMP_TIME));
-    const pull = ramp * (PICKUP_DRIFT_SPEED + MAGNET_BOOST * Math.max(0, 1 - dist / MAGNET_RANGE));
+    const pull = ramp * (PICKUP_DRIFT_SPEED + MAGNET_BOOST * Math.max(0, 1 - dist / magnetRange()));
     const burstFade = Math.exp(-1.2 * p.age);
     const bob = Math.sin(p.age * 2 + p.phase) * 14 * (1 - ramp); // gentle sideways wobble
     p.x += (p.burstX * burstFade + (dx / dist) * pull + bob) * dt;
@@ -1195,7 +1311,7 @@ function updateMiningLaser(dt) {
         age: 0,
       });
     }
-    damageTarget(target, MINING_DPS * dt);
+    damageTarget(target, miningDps() * dt);
   }
 }
 
@@ -1208,7 +1324,7 @@ function updateBolts(dt) {
   fireCooldown = Math.max(0, fireCooldown - dt);
   if (weapon === 'bolts' && firing() && fireCooldown === 0) {
     fireBolt();
-    fireCooldown = FIRE_INTERVAL;
+    fireCooldown = fireInterval();
   }
 
   bolts = bolts.filter((b) => {
@@ -1239,7 +1355,7 @@ function updateBolts(dt) {
         frame: Math.floor(b.age / BOLT_FRAME_TIME) % BOLT_FRAMES,
         age: 0,
       });
-      damageTarget(a, BOLT_DAMAGE);
+      damageTarget(a, boltDamage());
       return false;
     }
     return true;
@@ -1252,16 +1368,17 @@ function updateBolts(dt) {
 function update(dt) {
   time += dt;
   updateAudio();
+  updateWarp(dt);
 
   // The ship eases into a turn and keeps swinging for a moment after you let go.
   const turn = (right() ? 1 : 0) - (left() ? 1 : 0);
-  ship.angVel += turn * TURN_ACCEL * dt;
+  ship.angVel += turn * turnAccel() * dt;
   ship.angVel *= Math.exp(-TURN_DAMPING * dt);
   ship.angle += ship.angVel * dt;
 
   if (thrusting()) {
-    ship.vx += Math.sin(ship.angle) * THRUST * dt;
-    ship.vy -= Math.cos(ship.angle) * THRUST * dt;
+    ship.vx += Math.sin(ship.angle) * thrustPower() * dt;
+    ship.vy -= Math.cos(ship.angle) * thrustPower() * dt;
   }
 
   // Reverse thrust slows the ship down and then pushes it backwards, more gently
@@ -1271,7 +1388,7 @@ function update(dt) {
     const dirX = Math.sin(ship.angle);
     const dirY = -Math.cos(ship.angle);
     const forwardSpeed = ship.vx * dirX + ship.vy * dirY; // negative = going backwards
-    const push = Math.min(REVERSE_THRUST * dt, forwardSpeed + MAX_REVERSE_SPEED);
+    const push = Math.min(reverseThrustPower() * dt, forwardSpeed + MAX_REVERSE_SPEED);
     if (push > 0) {
       ship.vx -= dirX * push;
       ship.vy -= dirY * push;
@@ -1284,9 +1401,9 @@ function update(dt) {
   ship.vy *= damping;
 
   const speed = Math.hypot(ship.vx, ship.vy);
-  if (speed > MAX_SPEED) {
-    ship.vx *= MAX_SPEED / speed;
-    ship.vy *= MAX_SPEED / speed;
+  if (speed > maxSpeed()) {
+    ship.vx *= maxSpeed() / speed;
+    ship.vy *= maxSpeed() / speed;
   }
 
   ship.x += ship.vx * dt;
@@ -1546,9 +1663,11 @@ function drawHud() {
 
 // Shield bubbles (top row) and hull hearts (row below) in the top-left corner.
 function drawStatusRow(prefix, value, max, top) {
-  const count = Math.ceil(max / POINTS_PER_ICON);
+  // Up to 10 icons; beyond 100 points each icon is worth more so the row stays the same size.
+  const count = Math.min(10, Math.ceil(max / POINTS_PER_ICON));
+  const perIcon = max / count;
   for (let i = 0; i < count; i++) {
-    const r = (value - i * POINTS_PER_ICON) / POINTS_PER_ICON;
+    const r = (value - i * perIcon) / perIcon;
     const state = r >= 0.75 ? 'full' : (r > 0 ? 'half' : 'empty');
     const img = images[prefix + '_' + state];
     ctx.drawImage(img, HUD_MARGIN + i * (STATUS_ICON_SIZE + STATUS_ICON_GAP), top, STATUS_ICON_SIZE, STATUS_ICON_SIZE);
@@ -1558,14 +1677,14 @@ function drawStatusRow(prefix, value, max, top) {
 function drawStatusBars() {
   ctx.save();
   ctx.imageSmoothingEnabled = true;
-  drawStatusRow('bubble', ship.shield, SHIP_MAX_SHIELD, HUD_MARGIN);
-  drawStatusRow('heart', ship.health, SHIP_MAX_HEALTH, HUD_MARGIN + STATUS_ICON_SIZE + STATUS_ICON_GAP);
+  drawStatusRow('bubble', ship.shield, maxShield(), HUD_MARGIN);
+  drawStatusRow('heart', ship.health, maxHealth(), HUD_MARGIN + STATUS_ICON_SIZE + STATUS_ICON_GAP);
   ctx.restore();
 }
 
 // Shows which weapon is selected (keys 1 and 2) along the bottom of the screen.
 function drawWeaponSelector() {
-  const options = [['bolts', '1', ['Pulse', 'Cannon']], ['mining', '2', ['Mining', 'Laser']]];
+  const options = [['bolts', '1', ['Pulse', 'Cannon']], ['mining', '2', ['Mining', 'Laser']], ['warp', '3', ['Warp to', 'Station']]];
   const size = 88;
   const gap = 16;
   const totalW = options.length * size + (options.length - 1) * gap;
@@ -1576,7 +1695,9 @@ function drawWeaponSelector() {
   ctx.textBaseline = 'middle';
   options.forEach(([name, key, lines], i) => {
     const left = Math.round((window.innerWidth - totalW) / 2 + i * (size + gap));
-    const active = weapon === name;
+    const isWarp = name === 'warp';
+    if (isWarp) uiButtons.warp = { x: left, y: top, w: size, h: size };
+    const active = isWarp ? performance.now() < warpFlashUntil : weapon === name;
     ctx.fillStyle = active ? 'rgba(40, 70, 110, 0.75)' : 'rgba(5, 4, 10, 0.6)';
     ctx.fillRect(left, top, size, size);
     ctx.strokeStyle = active ? 'rgba(140, 200, 255, 0.9)' : 'rgba(255, 255, 255, 0.15)';
@@ -1866,18 +1987,242 @@ function draw() {
   drawMiningBeam(camX, camY);
   drawExplosion(camX, camY);
 
-  if (gameState === 'playing' && !ship.dead) {
+  if (gameState !== 'title' && !ship.dead) {
     drawThrusterFlames(w / 2, h / 2); // drawn first so the ship covers the flames' base
     drawShip(w / 2, h / 2);
     drawShieldEffect(w / 2, h / 2);
   }
 
-  if (gameState === 'playing') {
+  if (gameState !== 'title') {
+    drawWarpFx(w, h);
     drawStationPrompts(camX, camY);
     drawHud();
     drawStatusBars();
     drawWeaponSelector();
   }
+}
+
+// ---------- Warp to the nearest station (key 3) ----------
+let warpFlashUntil = 0; // when the Warp slot stops flashing
+
+// The warp has two parts: streaks rush in towards the ship (WARP_OUT_TIME), the ship
+// jumps, then a flash and shock rings burst out at the other end (WARP_IN_TIME).
+const WARP_OUT_TIME = 0.5;  // seconds of build-up before the jump
+const WARP_IN_TIME = 0.75;  // seconds of burst after arriving
+let warpFx = null;          // null, or { phase: 'out' | 'in', t, station }
+const warpStreaks = (() => {
+  const rand = mulberry32(4242);
+  return Array.from({ length: 70 }, () => ({ angle: rand() * Math.PI * 2, k: 0.35 + rand() * 0.65, w: 1 + Math.floor(rand() * 3) }));
+})();
+
+function warpToStation() {
+  if (gameState !== 'playing' || ship.dead || warpFx) return;
+  // Skip a station you're already at, so pressing it again goes to the next one.
+  const st = nearestStation(ship.x, ship.y, STATION_SELL_RANGE);
+  if (!st) return;
+  warpFx = { phase: 'out', t: 0, station: st };
+  warpFlashUntil = performance.now() + 350;
+}
+
+function updateWarp(dt) {
+  if (!warpFx) return;
+  if (ship.dead) { warpFx = null; return; }
+  warpFx.t += dt;
+  if (warpFx.phase === 'out' && warpFx.t >= WARP_OUT_TIME) {
+    const st = warpFx.station;
+    ship.x = st.x;
+    ship.y = st.y + 380; // just below the station, inside the range where the sell button appears
+    ship.vx = ship.vy = ship.angVel = 0;
+    ship.angle = 0;
+    updateChunks();
+    warpFx = { phase: 'in', t: 0, station: st };
+  } else if (warpFx.phase === 'in' && warpFx.t >= WARP_IN_TIME) {
+    warpFx = null;
+  }
+}
+
+// Drawn on top of the world, around the ship in the middle of the screen.
+function drawWarpFx(w, h) {
+  if (!warpFx) return;
+  const cx = w / 2;
+  const cy = h / 2;
+  const reach = Math.hypot(w, h) / 2;
+  const out = warpFx.phase === 'out';
+  const p = Math.min(1, warpFx.t / (out ? WARP_OUT_TIME : WARP_IN_TIME));
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.lineCap = 'butt';
+
+  // Streaks: rush inwards while charging, burst outwards after the jump.
+  for (const s of warpStreaks) {
+    const ease = out ? p * p : 1 - (1 - p) * (1 - p);
+    const head = out ? 40 + reach * (1 - ease) * (0.3 + 0.7 * s.k) : 40 + reach * ease * (0.4 + 0.8 * s.k);
+    const length = out ? (30 + 320 * p) * s.k : 360 * (1 - p) * s.k + 10;
+    const from = out ? head : head - length;
+    const to = out ? head + length : head;
+    const a = out ? 0.25 + 0.75 * p : 1 - p;
+    ctx.strokeStyle = 'rgba(' + (out ? '150, 225, 255' : '255, 235, 200') + ', ' + a.toFixed(3) + ')';
+    ctx.lineWidth = s.w * (out ? 1 + p : 2 - p);
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.sin(s.angle) * Math.max(0, from), cy - Math.cos(s.angle) * Math.max(0, from));
+    ctx.lineTo(cx + Math.sin(s.angle) * to, cy - Math.cos(s.angle) * to);
+    ctx.stroke();
+  }
+
+  // Rings: one shrinks around the ship while charging; two shock rings expand after the jump.
+  if (out) {
+    ctx.strokeStyle = 'rgba(160, 230, 255, ' + (0.2 + 0.8 * p).toFixed(3) + ')';
+    ctx.lineWidth = 3 + 7 * p;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 40 + 380 * (1 - p) * (1 - p), 0, Math.PI * 2);
+    ctx.stroke();
+  } else {
+    for (let i = 0; i < 2; i++) {
+      const q = Math.max(0, p - i * 0.18);
+      ctx.strokeStyle = 'rgba(255, 240, 210, ' + ((1 - q) * (1 - q)).toFixed(3) + ')';
+      ctx.lineWidth = 10 * (1 - q) + 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 30 + 650 * q, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+
+  // Screen flash: builds up before the jump and fades after it.
+  const flash = out ? p * p * p * 0.85 : (1 - p) * (1 - p) * 0.95;
+  if (flash > 0.005) {
+    ctx.fillStyle = (out ? 'rgba(190, 235, 255, ' : 'rgba(255, 250, 235, ') + flash.toFixed(3) + ')';
+    ctx.fillRect(0, 0, w, h);
+  }
+}
+
+window.addEventListener('keydown', (e) => {
+  if ((e.code === 'Digit3' || e.code === 'Numpad3') && !e.repeat) warpToStation();
+});
+
+// ---------- Station panel ----------
+// Opens over the game (which pauses) with a Trade tab and an Upgrades tab.
+let stationPanel = null;
+let stationTab = 'trade';
+
+function openStationPanel() {
+  if (gameState !== 'playing') return;
+  gameState = 'station';
+  keys.clear();
+  setLoop('thruster_loop', false);
+  setLoop('mining_laser_loop', false);
+  if (!stationPanel) stationPanel = createStationPanel();
+  stationTab = 'trade';
+  stationPanel.style.display = 'flex';
+  renderStationPanel();
+}
+
+function closeStationPanel() {
+  if (gameState !== 'station') return;
+  gameState = 'playing';
+  keys.clear();
+  last = performance.now();
+  stationPanel.style.display = 'none';
+}
+
+window.addEventListener('keydown', (e) => { if (e.code === 'Escape') closeStationPanel(); });
+
+function createStationPanel() {
+  const font = 'ui-monospace, Menlo, Consolas, "Courier New", monospace';
+  const style = document.createElement('style');
+  style.textContent = `
+    #station-panel button { font-family: ${font}; font-weight: bold; cursor: pointer; border: 2px solid #8cc8ff;
+      background: #1c2a44; color: #e8f0ff; padding: 8px 14px; font-size: 13px; letter-spacing: 0.08em; }
+    #station-panel button:hover:not(:disabled) { background: #2e4a78; color: #fff; }
+    #station-panel button:disabled { opacity: 0.35; cursor: default; }
+    #station-panel button.tab { background: transparent; border-color: #4a5778; color: #8a93a6; }
+    #station-panel button.tab.active { background: #2e4a78; border-color: #8cc8ff; color: #fff; }
+    #station-panel .row { display: flex; align-items: center; gap: 14px; padding: 10px 12px; border: 1px solid rgba(255,255,255,0.12);
+      background: rgba(255,255,255,0.04); margin-bottom: 8px; }
+    #station-panel .grow { flex: 1; min-width: 0; }
+    #station-panel .dim { color: #8a93a6; font-size: 12px; }
+    #station-panel .pips { color: #ffa63c; letter-spacing: 0.15em; }
+  `;
+  document.head.appendChild(style);
+
+  const overlay = document.createElement('div');
+  overlay.id = 'station-panel';
+  Object.assign(overlay.style, {
+    position: 'fixed', inset: '0', zIndex: '25', display: 'none', alignItems: 'center', justifyContent: 'center',
+    background: 'rgba(5,4,10,0.6)', fontFamily: font, color: '#e8f0ff',
+  });
+  const box = document.createElement('div');
+  box.id = 'station-box';
+  Object.assign(box.style, {
+    width: 'min(720px, 94vw)', maxHeight: '88vh', overflowY: 'auto', padding: '20px 22px',
+    background: '#0b0d1a', border: '3px solid #8cc8ff', boxShadow: '8px 8px 0 #05040a',
+  });
+  overlay.appendChild(box);
+  overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) closeStationPanel(); });
+  box.addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn || btn.disabled) return;
+    const act = btn.dataset.act;
+    if (act === 'close') { closeStationPanel(); return; }
+    if (act === 'tab') stationTab = btn.dataset.tab;
+    else if (act === 'sell') sellResource(btn.dataset.type, Number(btn.dataset.amount));
+    else if (act === 'sellall') sellEverything();
+    else if (act === 'buy') buyUpgrade(btn.dataset.id);
+    else if (act === 'repair') repairHull();
+    playSound('ui_click');
+    renderStationPanel();
+  });
+  document.body.appendChild(overlay);
+  return overlay;
+}
+
+function renderStationPanel() {
+  const box = stationPanel.querySelector('#station-box');
+  const names = { copper: 'Copper', crystal: 'Crystals', gold: 'Gold' };
+  let html = '<div style="display:flex;align-items:center;gap:10px;margin-bottom:16px">' +
+    '<div style="font-size:22px;font-weight:bold;letter-spacing:0.12em;flex:1">SPACE STATION</div>' +
+    '<div style="font-size:18px;color:#ffd76a">' + credits + ' credits</div></div>' +
+    '<div style="display:flex;gap:8px;margin-bottom:16px">' +
+    '<button class="tab' + (stationTab === 'trade' ? ' active' : '') + '" data-act="tab" data-tab="trade">TRADE</button>' +
+    '<button class="tab' + (stationTab === 'upgrades' ? ' active' : '') + '" data-act="tab" data-tab="upgrades">UPGRADES</button>' +
+    '<button class="tab' + (stationTab === 'repair' ? ' active' : '') + '" data-act="tab" data-tab="repair">REPAIR</button></div>';
+
+  if (stationTab === 'trade') {
+    let total = 0;
+    for (const type of Object.keys(RESOURCE_PRICES)) {
+      const have = resources[type];
+      total += have * RESOURCE_PRICES[type];
+      html += '<div class="row"><div class="grow"><div>' + names[type] + '</div>' +
+        '<div class="dim">' + RESOURCE_PRICES[type] + ' credits each</div></div>' +
+        '<div style="width:70px;text-align:right">x ' + have + '</div>' +
+        '<button data-act="sell" data-type="' + type + '" data-amount="1"' + (have < 1 ? ' disabled' : '') + '>SELL 1</button>' +
+        '<button data-act="sell" data-type="' + type + '" data-amount="' + have + '"' + (have < 1 ? ' disabled' : '') + '>SELL ALL</button></div>';
+    }
+    html += '<div style="margin-top:14px"><button data-act="sellall"' + (total === 0 ? ' disabled' : '') +
+      '>SELL EVERYTHING FOR ' + total + ' CREDITS</button></div>';
+  } else if (stationTab === 'repair') {
+    const missing = Math.ceil(maxHealth() - ship.health);
+    const cost = repairCost();
+    html += '<div class="row"><div class="grow"><div>Hull</div>' +
+      '<div class="dim">' + Math.ceil(ship.health) + ' / ' + maxHealth() + (missing > 0 ? '  (' + missing + ' damage, ' + REPAIR_COST_PER_POINT + ' credits per point)' : '  (undamaged)') + '</div></div>' +
+      '<button data-act="repair"' + (cost <= 0 || credits < cost ? ' disabled' : '') + '>' +
+      (cost <= 0 ? 'NO REPAIRS NEEDED' : 'REPAIR HULL ' + cost) + '</button></div>';
+    if (cost > 0 && credits < cost) html += '<div class="dim" style="margin-top:8px">Not enough credits: you need ' + (cost - credits) + ' more.</div>';
+  } else {
+    for (const u of UPGRADE_LIST) {
+      const level = upgrades[u.id];
+      const maxed = level >= UPGRADE_MAX_LEVEL;
+      const cost = maxed ? 0 : UPGRADE_COSTS[level];
+      html += '<div class="row"><div class="grow"><div>' + u.name + ' <span class="pips">' +
+        '■'.repeat(level) + '□'.repeat(UPGRADE_MAX_LEVEL - level) + '</span></div>' +
+        '<div class="dim">' + u.show(level) + (maxed ? ' (max)' : '  →  ' + u.show(level + 1)) + '</div></div>' +
+        '<button data-act="buy" data-id="' + u.id + '"' + (maxed || credits < cost ? ' disabled' : '') + '>' +
+        (maxed ? 'MAX' : 'BUY ' + cost) + '</button></div>';
+    }
+  }
+  html += '<div style="margin-top:18px;text-align:right"><button data-act="close">CLOSE (ESC)</button></div>';
+  box.innerHTML = html;
 }
 
 // ---------- Title screen ----------
@@ -1985,7 +2330,7 @@ function frame(now) {
   const dt = Math.min((now - last) / 1000, 0.05);
   last = now;
   if (gameState === 'playing') update(dt);
-  else updateTitle(dt);
+  else if (gameState === 'title') updateTitle(dt);
   draw();
   requestAnimationFrame(frame);
 }
