@@ -7,12 +7,19 @@ const ctx = canvas.getContext('2d');
 // ---------- Assets ----------
 const ASSET_PATHS = {
   ship: 'Assets/Ships/hero_ship_redesign.svg',
+  enemy: 'Assets/Ships/enemy_ship_redesign.svg',
   copper: 'Assets/Asteroids/asteroid_copper.svg',
   crystal: 'Assets/Asteroids/asteroid_crystal.svg',
   gold: 'Assets/Asteroids/asteroid_gold.svg',
   ice: 'Assets/Asteroids/asteroid_ice.svg',
   stone: 'Assets/Asteroids/asteroid_stone.svg',
   bolt: 'Assets/Hero Ship/Weapons/blue_laser_bolt_sheet.png',
+  heart_full: 'Assets/UI/heart_full.png',
+  heart_half: 'Assets/UI/heart_half.png',
+  heart_empty: 'Assets/UI/heart_empty.png',
+  bubble_full: 'Assets/UI/bubble_full.png',
+  bubble_half: 'Assets/UI/bubble_half.png',
+  bubble_empty: 'Assets/UI/bubble_empty.png',
 };
 const ASTEROID_TYPES = ['copper', 'crystal', 'gold', 'ice', 'stone'];
 
@@ -73,6 +80,7 @@ const DEBRIS_SPEED = [100, 260];   // pixels per second they fly outwards at
 const DEBRIS_LIFE = [1.0, 1.8];    // seconds before a piece has fully faded
 const DEBRIS_FADE_START = 0.4;     // fraction of its life before it starts fading
 const DUST_COLOURS = {         // dust tint for each asteroid type (r, g, b)
+  enemy: '200, 70, 90',
   copper: '200, 120, 70',
   crystal: '170, 120, 230',
   gold: '235, 195, 80',
@@ -113,10 +121,39 @@ const SHIELD_RY = 58 * SHIP_SCALE;
 const SHIELD_PIXEL = 4;          // size of the shield's chunky pixels on screen
 const SHIELD_FLASH_TIME = 0.6;   // seconds a hit flash lasts
 const SHIELD_THICKNESS = 0.05;   // thickness of the shield ring (fraction of its radius)
+// Enemy ships (sprite is 100x100; gun positions are measured on it and scaled)
+const ENEMY_SCALE = 1.5;
+const ENEMY_SPRITE_SIZE = 100;
+const ENEMY_RADIUS = 0.34 * ENEMY_SPRITE_SIZE * ENEMY_SCALE; // collision circle
+const ENEMY_MASS = 2.2;            // for collisions (a medium asteroid is about 1-2)
+const ENEMY_MAX_HEALTH = 60;
+const ENEMY_WANDER_SPEED = 130;    // pixels per second while drifting around
+const ENEMY_ATTACK_SPEED = 280;    // pixels per second while attacking you
+const ENEMY_ACCEL = 350;           // how quickly they speed up and slow down
+const ENEMY_TURN_SPEED = 3.0;      // radians per second
+const ENEMY_SIGHT_RANGE = 700;     // they notice you inside this distance (asteroids don't block their view)
+const ENEMY_LOSE_RANGE = 1200;     // an aggro enemy gives up if you stay further away than this...
+const ENEMY_LOSE_TIME = 4;         // ...for this many seconds
+const ENEMY_ATTACK_DISTANCE = 320; // distance they like to circle you at
+const ENEMY_FIRE_RANGE = 650;
+const ENEMY_FIRE_INTERVAL = 0.9;   // seconds between shots (a little random)
+const ENEMY_BOLT_SPEED = 520;
+const ENEMY_BOLT_LIFE = 1.6;       // seconds
+const ENEMY_BOLT_DAMAGE = 8;
+const ENEMY_BOLT_RADIUS = 7;
+const ENEMY_GUN_SIDE = 27 * ENEMY_SCALE;     // the two wing guns
+const ENEMY_GUN_FORWARD = 18 * ENEMY_SCALE;
+const ENEMY_MAX_NEARBY = 2;        // how many are allowed near you at once
+const ENEMY_NEARBY_RANGE = 2200;
+const ENEMY_SPAWN_INTERVAL = 6;    // seconds between spawn checks
+const ENEMY_FIRST_SPAWN = 3;       // seconds until the first one appears
+const ENEMY_SPAWN_DISTANCE = [1300, 1700]; // they appear off-screen at this distance
+const ENEMY_DESPAWN_DISTANCE = 3500;       // ...and vanish if left this far behind
 const EXPLOSION_PIXEL = 6;       // size of the explosion's chunky pixels on screen
 const GAME_OVER_DELAY = 1.5;     // seconds after the ship explodes before the game over screen
-const STATUS_BAR_WIDTH = 190;    // pixels, for the bars in the top-left corner
-const STATUS_BAR_HEIGHT = 14;    // pixels
+const STATUS_ICON_SIZE = 30;     // pixels, size of each heart / shield bubble in the top-left corner
+const STATUS_ICON_GAP = 4;       // pixels between icons and between the two rows
+const POINTS_PER_ICON = 10;      // each heart or bubble represents this much health / shield
 const TEST_KEY_DAMAGE = 20;      // TEMPORARY: damage dealt each time H is pressed
 
 // Health bars
@@ -247,6 +284,9 @@ let dust = [];    // dust clouds and specks from broken asteroids
 let debris = [];  // rock fragments flying out of broken asteroids
 let pickups = []; // resources floating towards the ship
 let shieldHits = []; // recent hits flashing on the ship's shield
+let enemies = [];     // enemy ships
+let enemyBolts = [];  // red bolts fired by enemies
+let enemySpawnTimer = ENEMY_FIRST_SPAWN;
 const beam = { active: false, x0: 0, y0: 0, x1: 0, y1: 0, hit: null }; // the mining laser this frame
 const resources = { copper: 0, gold: 0, crystal: 0 }; // what the player has collected
 let fireCooldown = 0;
@@ -322,6 +362,17 @@ function resolveCollisions() {
         collide(a, asteroids[j]);
       }
     }
+
+    // Enemy ships bump into you, the asteroids and each other.
+    for (let k = 0; k < enemies.length; k++) {
+      const e = enemies[k];
+      if (e.dead) continue;
+      if (!shipBody.dead) collide(shipBody, e);
+      for (const a of asteroids) collide(e, a);
+      for (let m = k + 1; m < enemies.length; m++) {
+        if (!enemies[m].dead) collide(e, enemies[m]);
+      }
+    }
   }
 }
 
@@ -381,12 +432,13 @@ function damageShip(amount, angle = Math.random() * Math.PI * 2) {
 }
 
 // ---------- Destruction, game over and respawn ----------
-let explosion = { flashAge: 99, x: 0, y: 0, particles: [] };
+let explosions = []; // each: { flashAge, x, y, particles }
 let gameOverShown = false;
 let gameOverScreen = null;
 
 const FIRE_PALETTE = ['#ffffff', '#ffe9a0', '#ffb040', '#ff6a1e', '#c8321c', '#5a2a2a', '#2a2230'];
 const HULL_PALETTE = ['#e8e4e0', '#e8e4e0', '#f08030', '#f08030', '#7a8a96', '#2a2e3a']; // matches the ship's colours
+const ENEMY_HULL_PALETTE = ['#8a6a85', '#6b4f66', '#c8323c', '#c8323c', '#3b2a3c', '#ff5a5a']; // matches the enemy's colours
 
 function destroyShip() {
   ship.dead = true;
@@ -394,18 +446,22 @@ function destroyShip() {
   ship.vx = ship.vy = ship.angVel = 0;
   reverseFiring = false;
   keys.clear();
+  spawnExplosion(ship.x, ship.y, HULL_PALETTE, 1);
+}
 
-  explosion = { flashAge: 0, x: ship.x, y: ship.y, particles: [] };
+// A pixel explosion: a flash plus fire pixels and chunks of hull in the given colours.
+function spawnExplosion(x, y, hullPalette, size) {
   const px = EXPLOSION_PIXEL;
+  const boom = { flashAge: 0, x, y, size, particles: [] };
 
   // A burst of fire pixels that cools from white to red to smoke...
-  for (let i = 0; i < 90; i++) {
+  for (let i = 0; i < Math.round(90 * size); i++) {
     const dir = Math.random() * Math.PI * 2;
-    const speed = 40 + Math.random() * 380;
-    explosion.particles.push({
+    const speed = (40 + Math.random() * 380) * size;
+    boom.particles.push({
       kind: 'fire',
-      x: ship.x + Math.cos(dir) * Math.random() * 30,
-      y: ship.y + Math.sin(dir) * Math.random() * 30,
+      x: x + Math.cos(dir) * Math.random() * 30 * size,
+      y: y + Math.sin(dir) * Math.random() * 30 * size,
       vx: Math.cos(dir) * speed,
       vy: Math.sin(dir) * speed,
       size: px * (1 + Math.floor(Math.random() * 3)),
@@ -413,15 +469,15 @@ function destroyShip() {
       age: 0,
     });
   }
-  // ...and larger pieces of hull in the ship's own colours that tumble outwards.
-  for (let i = 0; i < 26; i++) {
+  // ...and larger pieces of hull that tumble outwards.
+  for (let i = 0; i < Math.round(26 * size); i++) {
     const dir = Math.random() * Math.PI * 2;
-    const speed = 60 + Math.random() * 260;
-    explosion.particles.push({
+    const speed = (60 + Math.random() * 260) * size;
+    boom.particles.push({
       kind: 'hull',
-      colour: HULL_PALETTE[Math.floor(Math.random() * HULL_PALETTE.length)],
-      x: ship.x + Math.cos(dir) * Math.random() * 40,
-      y: ship.y + Math.sin(dir) * Math.random() * 40,
+      colour: hullPalette[Math.floor(Math.random() * hullPalette.length)],
+      x: x + Math.cos(dir) * Math.random() * 40 * size,
+      y: y + Math.sin(dir) * Math.random() * 40 * size,
       vx: Math.cos(dir) * speed,
       vy: Math.sin(dir) * speed,
       size: px * (1 + Math.floor(Math.random() * 3)),
@@ -429,19 +485,23 @@ function destroyShip() {
       age: 0,
     });
   }
+  explosions.push(boom);
 }
 
 function updateExplosion(dt) {
-  explosion.flashAge += dt;
   const slow = Math.max(0, 1 - 2.6 * dt);
-  explosion.particles = explosion.particles.filter((q) => {
-    q.age += dt;
-    q.x += q.vx * dt;
-    q.y += q.vy * dt;
-    q.vx *= slow;
-    q.vy *= slow;
-    return q.age < q.life;
-  });
+  for (const boom of explosions) {
+    boom.flashAge += dt;
+    boom.particles = boom.particles.filter((q) => {
+      q.age += dt;
+      q.x += q.vx * dt;
+      q.y += q.vy * dt;
+      q.vx *= slow;
+      q.vy *= slow;
+      return q.age < q.life;
+    });
+  }
+  explosions = explosions.filter((boom) => boom.flashAge < 0.4 || boom.particles.length > 0);
 }
 
 function showGameOver() {
@@ -495,7 +555,10 @@ function respawn() {
   });
   shieldHits = [];
   bolts = [];
-  explosion = { flashAge: 99, x: 0, y: 0, particles: [] };
+  explosions = [];
+  enemies = [];
+  enemyBolts = [];
+  enemySpawnTimer = ENEMY_FIRST_SPAWN;
   keys.clear();
   gameOverShown = false;
   if (gameOverScreen) {
@@ -517,6 +580,218 @@ function updateShipStatus(dt) {
     ship.shieldCooldown = Math.max(0, ship.shieldCooldown - dt);
   } else if (ship.shield < SHIP_MAX_SHIELD) {
     ship.shield = Math.min(SHIP_MAX_SHIELD, ship.shield + SHIELD_REGEN_RATE * dt);
+  }
+}
+
+// ---------- Enemy ships ----------
+function wrapAngle(a) {
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
+
+function spawnEnemy() {
+  const angle = Math.random() * Math.PI * 2;
+  const dist = ENEMY_SPAWN_DISTANCE[0] + Math.random() * (ENEMY_SPAWN_DISTANCE[1] - ENEMY_SPAWN_DISTANCE[0]);
+  enemies.push({
+    isEnemy: true, type: 'enemy', dead: false,
+    x: ship.x + Math.cos(angle) * dist,
+    y: ship.y + Math.sin(angle) * dist,
+    vx: 0, vy: 0,
+    angle: Math.random() * Math.PI * 2, // 0 = pointing up
+    radius: ENEMY_RADIUS, mass: ENEMY_MASS,
+    health: ENEMY_MAX_HEALTH, maxHealth: ENEMY_MAX_HEALTH,
+    aggro: false,       // true once it has spotted you
+    lostTimer: 0,       // how long you've been out of its range
+    wanderHeading: Math.random() * Math.PI * 2, // the way it is drifting (0 = up)
+    wanderTimer: Math.random() * 2,             // time until it changes direction a little
+    fireCooldown: 1,
+    gunSide: 1,         // alternates between its two guns
+    orbitDir: Math.random() < 0.5 ? -1 : 1, // which way it circles you
+  });
+}
+
+function updateEnemies(dt) {
+  enemySpawnTimer -= dt;
+  if (enemySpawnTimer <= 0) {
+    enemySpawnTimer = ENEMY_SPAWN_INTERVAL;
+    if (!ship.dead) {
+      const nearby = enemies.filter((e) => Math.hypot(e.x - ship.x, e.y - ship.y) < ENEMY_NEARBY_RANGE).length;
+      if (nearby < ENEMY_MAX_NEARBY) spawnEnemy();
+    }
+  }
+
+  enemies = enemies.filter((e) => !e.dead && Math.hypot(e.x - ship.x, e.y - ship.y) < ENEMY_DESPAWN_DISTANCE);
+  for (const e of enemies) updateEnemy(e, dt);
+}
+
+function updateEnemy(e, dt) {
+  const dx = ship.x - e.x;
+  const dy = ship.y - e.y;
+  const dist = Math.hypot(dx, dy) || 1;
+
+  // ---- Has it spotted you (or lost you)? ----
+  if (ship.dead) {
+    e.aggro = false;
+  } else if (!e.aggro) {
+    if (dist < ENEMY_SIGHT_RANGE) {
+      e.aggro = true;
+      e.lostTimer = 0;
+    }
+  } else if (dist > ENEMY_LOSE_RANGE) {
+    e.lostTimer += dt;
+    if (e.lostTimer > ENEMY_LOSE_TIME) e.aggro = false;
+  } else {
+    e.lostTimer = 0;
+  }
+
+  let desiredX = 0;
+  let desiredY = 0;
+  let faceAngle = e.angle;
+
+  if (e.aggro) {
+    // Aim a little ahead of where you're going, face that way and circle you.
+    const lead = Math.min(dist / ENEMY_BOLT_SPEED, 1.2) * 0.6;
+    const aimX = ship.x + ship.vx * lead;
+    const aimY = ship.y + ship.vy * lead;
+    faceAngle = Math.atan2(aimX - e.x, -(aimY - e.y));
+    e.aimX = aimX;
+    e.aimY = aimY;
+
+    const ux = -dx / dist; // from you towards the enemy
+    const uy = -dy / dist;
+    const rot = e.orbitDir * 0.6;
+    const orbitX = ship.x + (ux * Math.cos(rot) - uy * Math.sin(rot)) * ENEMY_ATTACK_DISTANCE;
+    const orbitY = ship.y + (ux * Math.sin(rot) + uy * Math.cos(rot)) * ENEMY_ATTACK_DISTANCE;
+    const toX = orbitX - e.x;
+    const toY = orbitY - e.y;
+    const toDist = Math.hypot(toX, toY) || 1;
+    const speed = Math.min(ENEMY_ATTACK_SPEED, toDist * 2);
+    desiredX = (toX / toDist) * speed;
+    desiredY = (toY / toDist) * speed;
+  } else {
+    // Wander aimlessly: keep drifting, changing direction a little every few seconds.
+    e.wanderTimer -= dt;
+    if (e.wanderTimer <= 0) {
+      e.wanderHeading += (Math.random() - 0.5) * 2.4;
+      e.wanderTimer = 1.5 + Math.random() * 2;
+    }
+    desiredX = Math.sin(e.wanderHeading) * ENEMY_WANDER_SPEED;
+    desiredY = -Math.cos(e.wanderHeading) * ENEMY_WANDER_SPEED;
+    if (Math.hypot(e.vx, e.vy) > 20) faceAngle = Math.atan2(e.vx, -e.vy);
+  }
+
+  // ---- Steer around asteroids ----
+  let avoidX = 0;
+  let avoidY = 0;
+  for (const a of asteroids) {
+    if (a.dead) continue;
+    const ax = e.x - a.x;
+    const ay = e.y - a.y;
+    const d = Math.hypot(ax, ay) || 1;
+    const safe = a.radius + e.radius + 120;
+    if (d < safe) {
+      const push = (1 - d / safe) * ENEMY_ATTACK_SPEED * 1.5;
+      desiredX += (ax / d) * push;
+      desiredY += (ay / d) * push;
+      avoidX += (ax / d) * push;
+      avoidY += (ay / d) * push;
+    }
+  }
+  if (!e.aggro && Math.hypot(avoidX, avoidY) > 30) {
+    e.wanderHeading = Math.atan2(avoidX, -avoidY); // head away from the rock
+  }
+  const desiredSpeed = Math.hypot(desiredX, desiredY);
+  const maxSpeed = ENEMY_ATTACK_SPEED * 1.2;
+  if (desiredSpeed > maxSpeed) {
+    desiredX *= maxSpeed / desiredSpeed;
+    desiredY *= maxSpeed / desiredSpeed;
+  }
+
+  // ---- Move: ease the velocity towards what it wants, and turn smoothly ----
+  let dvx = desiredX - e.vx;
+  let dvy = desiredY - e.vy;
+  const dv = Math.hypot(dvx, dvy);
+  const maxDv = ENEMY_ACCEL * dt;
+  if (dv > maxDv) {
+    dvx *= maxDv / dv;
+    dvy *= maxDv / dv;
+  }
+  e.vx += dvx;
+  e.vy += dvy;
+  e.x += e.vx * dt;
+  e.y += e.vy * dt;
+
+  const turnLeft = wrapAngle(faceAngle - e.angle);
+  const maxTurn = ENEMY_TURN_SPEED * dt;
+  e.angle += Math.max(-maxTurn, Math.min(maxTurn, turnLeft * Math.min(1, 10 * dt)));
+
+  // ---- Shoot when it is lined up on you ----
+  e.fireCooldown = Math.max(0, e.fireCooldown - dt);
+  if (e.aggro && !ship.dead && dist < ENEMY_FIRE_RANGE && e.fireCooldown === 0 &&
+      Math.abs(wrapAngle(faceAngle - e.angle)) < 0.2) {
+    fireEnemyBolt(e);
+    e.fireCooldown = ENEMY_FIRE_INTERVAL * (0.8 + Math.random() * 0.4);
+  }
+}
+
+function fireEnemyBolt(e) {
+  const side = e.gunSide;
+  e.gunSide = -e.gunSide;
+  const dirX = Math.sin(e.angle);
+  const dirY = -Math.cos(e.angle);
+  const sideX = Math.cos(e.angle);
+  const sideY = Math.sin(e.angle);
+  const muzzleX = e.x + dirX * ENEMY_GUN_FORWARD + sideX * ENEMY_GUN_SIDE * side;
+  const muzzleY = e.y + dirY * ENEMY_GUN_FORWARD + sideY * ENEMY_GUN_SIDE * side;
+
+  // Shoot from the gun towards where it is aiming (never more than a little off
+  // the way the ship is facing), with a small random error so it isn't perfect.
+  const toAim = Math.atan2(e.aimX - muzzleX, -(e.aimY - muzzleY));
+  const offFacing = Math.max(-0.25, Math.min(0.25, wrapAngle(toAim - e.angle)));
+  const aim = e.angle + offFacing + (Math.random() - 0.5) * 0.07;
+
+  enemyBolts.push({
+    x: muzzleX,
+    y: muzzleY,
+    vx: Math.sin(aim) * ENEMY_BOLT_SPEED,
+    vy: -Math.cos(aim) * ENEMY_BOLT_SPEED,
+    age: 0,
+  });
+}
+
+function updateEnemyBolts(dt) {
+  enemyBolts = enemyBolts.filter((b) => {
+    b.age += dt;
+    if (b.age > ENEMY_BOLT_LIFE) return false;
+    const prevX = b.x;
+    const prevY = b.y;
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+
+    if (!ship.dead &&
+        segmentCircleHit(prevX, prevY, b.x, b.y, ship.x, ship.y, SHIP_RADIUS + ENEMY_BOLT_RADIUS) !== null) {
+      damageShip(ENEMY_BOLT_DAMAGE, Math.atan2(b.y - ship.y, b.x - ship.x));
+      return false;
+    }
+    for (const a of asteroids) {
+      if (a.dead) continue;
+      if (segmentCircleHit(prevX, prevY, b.x, b.y, a.x, a.y, a.radius + ENEMY_BOLT_RADIUS) !== null) return false;
+    }
+    return true;
+  });
+}
+
+function damageEnemy(e, amount) {
+  if (e.dead) return;
+  e.health -= amount;
+  if (!ship.dead) {
+    e.aggro = true; // being shot gets its attention
+    e.lostTimer = 0;
+  }
+  if (e.health <= 0) {
+    e.dead = true;
+    spawnExplosion(e.x, e.y, ENEMY_HULL_PALETTE, 0.8);
   }
 }
 
@@ -702,7 +977,7 @@ function updateMiningLaser(dt) {
 
   // The beam stops at the nearest asteroid in its path.
   let reach = MINING_RANGE;
-  for (const a of asteroids) {
+  for (const a of asteroids.concat(enemies)) {
     if (a.dead) continue;
     const t = rayCircleHit(beam.x0, beam.y0, dirX, dirY, a.x, a.y, a.radius);
     if (t !== null && t < reach) {
@@ -730,8 +1005,13 @@ function updateMiningLaser(dt) {
         age: 0,
       });
     }
-    damageAsteroid(target, MINING_DPS * dt);
+    damageTarget(target, MINING_DPS * dt);
   }
+}
+
+function damageTarget(target, amount) {
+  if (target.isEnemy) damageEnemy(target, amount);
+  else damageAsteroid(target, amount);
 }
 
 function updateBolts(dt) {
@@ -752,7 +1032,7 @@ function updateBolts(dt) {
 
     // Bolts stop when they hit an asteroid (checked along the path travelled
     // this frame so fast bolts can't skip through).
-    for (const a of asteroids) {
+    for (const a of asteroids.concat(enemies)) {
       if (a.dead) continue;
       const t = segmentCircleHit(prevX, prevY, b.x, b.y, a.x, a.y, a.radius + BOLT_RADIUS);
       if (t === null) continue;
@@ -769,7 +1049,7 @@ function updateBolts(dt) {
         frame: Math.floor(b.age / BOLT_FRAME_TIME) % BOLT_FRAMES,
         age: 0,
       });
-      damageAsteroid(a, BOLT_DAMAGE);
+      damageTarget(a, BOLT_DAMAGE);
       return false;
     }
     return true;
@@ -825,9 +1105,11 @@ function update(dt) {
     a.y += a.vy * dt;
   }
 
+  updateEnemies(dt);
   resolveCollisions();
   updateChunks();
   updateBolts(dt);
+  updateEnemyBolts(dt);
   updateMiningLaser(dt);
   updateDust(dt);
   updateDebris(dt);
@@ -848,7 +1130,7 @@ function drawSprite(img, x, y, scale, angle) {
 }
 
 function drawHealthBars(camX, camY) {
-  for (const a of asteroids) {
+  for (const a of asteroids.concat(enemies)) {
     if (a.dead) continue;
     if (!SHOW_FULL_HEALTH_BARS && a.health >= a.maxHealth) continue;
 
@@ -971,6 +1253,43 @@ function drawThrusterFlames(cx, cy) {
   ctx.restore();
 }
 
+function drawEnemies(camX, camY) {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  for (const e of enemies) {
+    const x = e.x - camX;
+    const y = e.y - camY;
+    const margin = e.radius * 2;
+    if (x < -margin || x > w + margin || y < -margin || y > h + margin) continue;
+    drawSprite(images.enemy, x, y, ENEMY_SCALE, e.angle);
+  }
+}
+
+// Red bolts: a glowing streak trailing behind the bolt's head.
+function drawEnemyBolts(camX, camY) {
+  if (enemyBolts.length === 0) return;
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.lineCap = 'round';
+  for (const b of enemyBolts) {
+    const speed = Math.hypot(b.vx, b.vy);
+    const tailX = b.x - (b.vx / speed) * 34 - camX;
+    const tailY = b.y - (b.vy / speed) * 34 - camY;
+    const headX = b.x - camX;
+    const headY = b.y - camY;
+    const layers = [[14, 0.22, '255, 60, 60'], [7, 0.8, '255, 90, 70'], [3, 1, '255, 235, 225']];
+    for (const [width, alpha, colour] of layers) {
+      ctx.strokeStyle = 'rgba(' + colour + ', ' + alpha + ')';
+      ctx.lineWidth = width;
+      ctx.beginPath();
+      ctx.moveTo(tailX, tailY);
+      ctx.lineTo(headX, headY);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
 function drawPickups(camX, camY) {
   const w = window.innerWidth;
   const h = window.innerHeight;
@@ -1009,46 +1328,22 @@ function drawHud() {
   ctx.restore();
 }
 
-// Shield and hull bars in the top-left corner.
+// Shield bubbles (top row) and hull hearts (row below) in the top-left corner.
+function drawStatusRow(prefix, value, max, top) {
+  const count = Math.ceil(max / POINTS_PER_ICON);
+  for (let i = 0; i < count; i++) {
+    const r = (value - i * POINTS_PER_ICON) / POINTS_PER_ICON;
+    const state = r >= 0.75 ? 'full' : (r > 0 ? 'half' : 'empty');
+    const img = images[prefix + '_' + state];
+    ctx.drawImage(img, HUD_MARGIN + i * (STATUS_ICON_SIZE + STATUS_ICON_GAP), top, STATUS_ICON_SIZE, STATUS_ICON_SIZE);
+  }
+}
+
 function drawStatusBars() {
-  const rows = [
-    { label: 'SHIELD', value: ship.shield, max: SHIP_MAX_SHIELD, colour: 'hsl(200, 95%, 62%)' },
-    {
-      label: 'HULL', value: ship.health, max: SHIP_MAX_HEALTH,
-      colour: 'hsl(' + Math.round((ship.health / SHIP_MAX_HEALTH) * 120) + ', 85%, 55%)',
-    },
-  ];
-  const pad = 10;
-  const rowH = 11 + STATUS_BAR_HEIGHT + 8;
-  const panelW = STATUS_BAR_WIDTH + pad * 2;
-  const panelH = rows.length * rowH + pad * 2 - 8;
-  const left = HUD_MARGIN;
-  const top = HUD_MARGIN;
-
   ctx.save();
-  ctx.fillStyle = 'rgba(5, 4, 10, 0.65)';
-  ctx.fillRect(left, top, panelW, panelH);
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.15)';
-  ctx.lineWidth = 1;
-  ctx.strokeRect(left + 0.5, top + 0.5, panelW - 1, panelH - 1);
-
-  ctx.textBaseline = 'top';
-  rows.forEach((row, i) => {
-    const y = top + pad + i * rowH;
-    ctx.font = 'bold 11px ui-monospace, Menlo, Consolas, monospace';
-    ctx.textAlign = 'left';
-    ctx.fillStyle = 'rgba(232, 240, 255, 0.7)';
-    ctx.fillText(row.label, left + pad, y);
-    ctx.textAlign = 'right';
-    ctx.fillStyle = '#e8f0ff';
-    ctx.fillText(String(Math.ceil(row.value)), left + panelW - pad, y);
-
-    const barY = y + 14;
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
-    ctx.fillRect(left + pad, barY, STATUS_BAR_WIDTH, STATUS_BAR_HEIGHT);
-    ctx.fillStyle = row.colour;
-    ctx.fillRect(left + pad, barY, Math.round(STATUS_BAR_WIDTH * (row.value / row.max)), STATUS_BAR_HEIGHT);
-  });
+  ctx.imageSmoothingEnabled = true;
+  drawStatusRow('bubble', ship.shield, SHIP_MAX_SHIELD, HUD_MARGIN);
+  drawStatusRow('heart', ship.health, SHIP_MAX_HEALTH, HUD_MARGIN + STATUS_ICON_SIZE + STATUS_ICON_GAP);
   ctx.restore();
 }
 
@@ -1193,40 +1488,42 @@ function drawExplosion(camX, camY) {
   const px = EXPLOSION_PIXEL;
   const snap = (v) => Math.round(v / px) * px;
 
-  // Expanding flash disc (additive), brightest in the middle.
-  const FLASH_TIME = 0.4;
-  if (explosion.flashAge < FLASH_TIME) {
-    const p = explosion.flashAge / FLASH_TIME;
-    const radius = 20 + 130 * (1 - Math.pow(1 - p, 3));
-    const cx = snap(explosion.x - camX);
-    const cy = snap(explosion.y - camY);
-    ctx.save();
-    ctx.globalCompositeOperation = 'lighter';
-    const cells = Math.ceil(radius / px);
-    for (let j = -cells; j <= cells; j++) {
-      for (let i = -cells; i <= cells; i++) {
-        const d = Math.hypot(i * px, j * px) / radius;
-        if (d > 1) continue;
-        const heat = 1 - d;
-        const alpha = Math.min(1, (0.25 + heat) * (1 - p));
-        ctx.fillStyle = heat > 0.55
-          ? 'rgba(255, 250, 225, ' + alpha + ')'
-          : 'rgba(255, 150, 50, ' + alpha * 0.8 + ')';
-        ctx.fillRect(cx + i * px, cy + j * px, px, px);
+  for (const boom of explosions) {
+    // Expanding flash disc (additive), brightest in the middle.
+    const FLASH_TIME = 0.4;
+    if (boom.flashAge < FLASH_TIME) {
+      const p = boom.flashAge / FLASH_TIME;
+      const radius = (20 + 130 * (1 - Math.pow(1 - p, 3))) * boom.size;
+      const cx = snap(boom.x - camX);
+      const cy = snap(boom.y - camY);
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      const cells = Math.ceil(radius / px);
+      for (let j = -cells; j <= cells; j++) {
+        for (let i = -cells; i <= cells; i++) {
+          const d = Math.hypot(i * px, j * px) / radius;
+          if (d > 1) continue;
+          const heat = 1 - d;
+          const alpha = Math.min(1, (0.25 + heat) * (1 - p));
+          ctx.fillStyle = heat > 0.55
+            ? 'rgba(255, 250, 225, ' + alpha + ')'
+            : 'rgba(255, 150, 50, ' + alpha * 0.8 + ')';
+          ctx.fillRect(cx + i * px, cy + j * px, px, px);
+        }
       }
+      ctx.restore();
     }
-    ctx.restore();
-  }
 
-  for (const q of explosion.particles) {
-    const p = q.age / q.life;
-    ctx.globalAlpha = p < 0.7 ? 1 : 1 - (p - 0.7) / 0.3;
-    ctx.fillStyle = q.kind === 'fire'
-      ? FIRE_PALETTE[Math.min(FIRE_PALETTE.length - 1, Math.floor(p * FIRE_PALETTE.length))]
-      : q.colour;
-    ctx.fillRect(snap(q.x - camX), snap(q.y - camY), q.size, q.size);
+    for (const q of boom.particles) {
+      const p = q.age / q.life;
+      ctx.globalAlpha = p < 0.7 ? 1 : 1 - (p - 0.7) / 0.3;
+      ctx.fillStyle = q.kind === 'fire'
+        ? FIRE_PALETTE[Math.min(FIRE_PALETTE.length - 1, Math.floor(p * FIRE_PALETTE.length))]
+        : q.colour;
+      ctx.fillRect(snap(q.x - camX), snap(q.y - camY), q.size, q.size);
+    }
+    ctx.globalAlpha = 1;
   }
-  ctx.globalAlpha = 1;
 }
 
 function drawShip(x, y) {
@@ -1262,11 +1559,13 @@ function draw() {
     drawSprite(images[a.type], sx, sy, a.scale, a.angle + a.spin * time);
   }
 
+  drawEnemies(camX, camY);
   drawDebris(camX, camY);
   drawPickups(camX, camY);
   drawDust(camX, camY);
   drawHealthBars(camX, camY);
   drawBolts(camX, camY);
+  drawEnemyBolts(camX, camY);
   drawMiningBeam(camX, camY);
   drawExplosion(camX, camY);
 
