@@ -14,6 +14,12 @@ const ASSET_PATHS = {
   ice: 'Assets/Asteroids/asteroid_ice.svg',
   stone: 'Assets/Asteroids/asteroid_stone.svg',
   bolt: 'Assets/Hero Ship/Weapons/blue_laser_bolt_sheet.png',
+  command_hub: 'Assets/Space stations/command_hub.svg',
+  dual_pad_spaceport: 'Assets/Space stations/dual_pad_spaceport.svg',
+  mining_refinery: 'Assets/Space stations/mining_refinery.svg',
+  radial_docking_hub: 'Assets/Space stations/radial_docking_hub.svg',
+  research_outpost: 'Assets/Space stations/research_outpost.svg',
+  ring_station: 'Assets/Space stations/ring_station.svg',
   heart_full: 'Assets/UI/heart_full.png',
   heart_half: 'Assets/UI/heart_half.png',
   heart_empty: 'Assets/UI/heart_empty.png',
@@ -21,6 +27,7 @@ const ASSET_PATHS = {
   bubble_half: 'Assets/UI/bubble_half.png',
   bubble_empty: 'Assets/UI/bubble_empty.png',
 };
+const STATION_TYPES = ['command_hub', 'dual_pad_spaceport', 'mining_refinery', 'radial_docking_hub', 'research_outpost', 'ring_station'];
 const ASTEROID_TYPES = ['copper', 'crystal', 'gold', 'ice', 'stone'];
 
 const images = {};
@@ -177,6 +184,139 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => keys.delete(e.code));
 window.addEventListener('blur', () => keys.clear());
 
+// ---------- Audio ----------
+// Sounds are decoded with the Web Audio API. Browsers only allow audio after the
+// first key press or click, so everything starts on that first interaction.
+// If the files can't be fetched (e.g. the page was opened straight from disk), plain
+// <audio> elements are used instead.
+const SOUND_PATHS = {
+  bolt_fire_01: 'Assets/Audio pack/bolt_fire_01.wav',
+  bolt_fire_02: 'Assets/Audio pack/bolt_fire_02.wav',
+  bolt_fire_03: 'Assets/Audio pack/bolt_fire_03.wav',
+  enemy_bolt_fire: 'Assets/Audio pack/enemy_bolt_fire.wav',
+  asteroid_break: 'Assets/Audio pack/asteroid_break.wav',
+  resource_pickup: 'Assets/Audio pack/resource_pickup.wav',
+  shield_hit: 'Assets/Audio pack/shield_hit.wav',
+  hull_hit_collision_thud: 'Assets/Audio pack/hull_hit_collision_thud.wav',
+  ship_explosion: 'Assets/Audio pack/ship_explosion.wav',
+  thruster_loop: 'Assets/Audio pack/thruster_loop.wav',
+  mining_laser_loop: 'Assets/Audio pack/mining_laser_loop.wav',
+  ui_click: 'Assets/Audio pack/ui_click.wav',
+};
+const SOUND_VOLUME = {
+  bolt_fire: 0.45, enemy_bolt_fire: 0.4, asteroid_break: 0.7, resource_pickup: 0.5,
+  shield_hit: 0.6, hull_hit_collision_thud: 0.7, ship_explosion: 0.9, ui_click: 0.5,
+  thruster_loop: 0.35, mining_laser_loop: 0.4,
+};
+const SOUND_HEARING_RANGE = 1400;  // pixels; sounds from further away than this are silent
+const SOUND_MIN_GAP = 0.06;        // seconds, so rapid repeats of one sound don't stack up
+
+const audio = { ctx: null, buffers: {}, elements: {}, loops: {}, lastPlayed: {}, started: false };
+
+function startAudio() {
+  if (audio.started) {
+    if (audio.ctx && audio.ctx.state === 'suspended') audio.ctx.resume();
+    return;
+  }
+  audio.started = true;
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (AudioCtx) {
+    audio.ctx = new AudioCtx();
+    audio.ctx.resume();
+  }
+  for (const [name, src] of Object.entries(SOUND_PATHS)) {
+    const useElement = () => { audio.elements[name] = new Audio(encodeURI(src)); };
+    if (!audio.ctx) { useElement(); continue; }
+    fetch(encodeURI(src))
+      .then((r) => r.arrayBuffer())
+      .then((data) => new Promise((ok, fail) => audio.ctx.decodeAudioData(data, ok, fail)))
+      .then((buffer) => { audio.buffers[name] = buffer; })
+      .catch(useElement);
+  }
+}
+window.addEventListener('keydown', startAudio);
+window.addEventListener('pointerdown', startAudio);
+
+function soundVolume(name) {
+  return SOUND_VOLUME[name] !== undefined ? SOUND_VOLUME[name] : (SOUND_VOLUME[name.replace(/_\d+$/, '')] || 0.5);
+}
+
+// Plays a one-shot. `volume` is a multiplier on the sound's own level.
+function playSound(name, volume = 1) {
+  if (!audio.started || volume <= 0) return;
+  const now = performance.now() / 1000;
+  if (now - (audio.lastPlayed[name] || 0) < SOUND_MIN_GAP) return;
+  audio.lastPlayed[name] = now;
+  const level = Math.min(1, soundVolume(name) * volume);
+  if (audio.buffers[name]) {
+    const src = audio.ctx.createBufferSource();
+    const gain = audio.ctx.createGain();
+    src.buffer = audio.buffers[name];
+    gain.gain.value = level;
+    src.connect(gain).connect(audio.ctx.destination);
+    src.start();
+  } else if (audio.elements[name]) {
+    const el = audio.elements[name].cloneNode();
+    el.volume = level;
+    el.play().catch(() => {});
+  }
+}
+
+// Plays a one-shot that fades with distance from the ship.
+function playSoundAt(name, x, y, volume = 1) {
+  const d = Math.hypot(x - ship.x, y - ship.y);
+  playSound(name, volume * Math.max(0, 1 - d / SOUND_HEARING_RANGE));
+}
+
+// Starts or stops a looping sound, fading it in and out rather than cutting.
+function setLoop(name, on) {
+  if (!audio.started) return;
+  let loop = audio.loops[name];
+  if (!loop) {
+    if (!on) return;
+    if (audio.buffers[name]) {
+      const src = audio.ctx.createBufferSource();
+      const gain = audio.ctx.createGain();
+      src.buffer = audio.buffers[name];
+      src.loop = true;
+      gain.gain.value = 0;
+      src.connect(gain).connect(audio.ctx.destination);
+      src.start();
+      loop = { src, gain };
+    } else if (audio.elements[name]) {
+      const el = audio.elements[name].cloneNode();
+      el.loop = true;
+      el.volume = 0;
+      el.play().catch(() => {});
+      loop = { el };
+    } else {
+      return;
+    }
+    audio.loops[name] = loop;
+  }
+  const target = on ? soundVolume(name) : 0;
+  if (loop.gain) {
+    loop.gain.gain.setTargetAtTime(target, audio.ctx.currentTime, 0.05);
+  } else {
+    loop.el.volume += (target - loop.el.volume) * 0.3;
+  }
+}
+
+function updateAudio() {
+  setLoop('thruster_loop', thrusting() || reversing());
+  setLoop('mining_laser_loop', beam.active && !ship.dead);
+}
+
+// Clicks on the Open and Sell resources buttons make a click sound (they do nothing else yet).
+const uiButtons = { open: null, sell: [] }; // screen rectangles, refreshed every frame
+function inRect(r, x, y) { return r && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h; }
+canvas.addEventListener('pointerdown', (e) => {
+  const rect = canvas.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  const y = e.clientY - rect.top;
+  if (inRect(uiButtons.open, x, y) || uiButtons.sell.some((r) => inRect(r, x, y))) playSound('ui_click');
+});
+
 let weapon = 'bolts'; // 'bolts' or 'mining'
 window.addEventListener('keydown', (e) => {
   if (e.code === 'Digit1' || e.code === 'Numpad1') weapon = 'bolts';
@@ -210,6 +350,45 @@ function hashChunk(cx, cy) {
   return h ^ (h >>> 16);
 }
 
+// ---------- Space stations (scenery for now) ----------
+// One region of the world may hold one station, placed deterministically so it is
+// always in the same spot. Stations are rare and are not solid.
+const STATION_REGION_SIZE = 3000;   // pixels per region
+const STATION_CHANCE = 0.6;         // chance that a region has a station
+const STATION_SCALE = 4;            // 128px art drawn at 4x
+const STATION_CLEARANCE = 300;      // extra empty space around a station's edge, in pixels
+const STATION_RADIUS = 64 * STATION_SCALE * 0.8 + STATION_CLEARANCE; // asteroids keep clear of this
+const STATION_CLEAR_RADIUS = 1500;  // no stations this close to the starting point
+const stationRegions = new Map();
+
+// Light positions on each station's 128px art: beacons flash, windows glow.
+const STATION_LIGHTS = {"command_hub":{"beacons":[[64.7,9.7],[77.5,31.5],[16.4,47.8],[105.0,78.0],[21.5,81.5],[33.5,90.5],[77.0,100.0],[72.5,104.5]],"windows":[[65.6,70.3,12,12],[65.5,44.2,14,5],[94.1,71.5,14,2],[43.3,67.0,8,3],[30.5,67.0,8,3],[95.1,51.4,11,2],[65.7,82.3,7,3],[77.0,94.5,7,2],[24.0,67.0,3,3],[33.5,86.5,4,2],[65.8,71.3,3,3],[68.5,21.5,2,2]]},"dual_pad_spaceport":{"beacons":[[53.4,1.2],[51.0,6.0],[38.5,20.5],[16.5,74.5]],"windows":[[55.5,81.6,10,15],[93.0,32.0,9,14],[25.9,70.0,11,3],[97.6,74.0,10,3],[85.9,30.4,3,10],[41.5,43.0,8,3],[54.7,18.7,8,3],[57.8,60.8,6,6],[113.6,61.5,4,8],[84.5,72.5,6,2],[65.0,59.6,5,2],[107.5,43.7,4,2],[101.8,46.5,4,2],[107.5,46.3,4,2],[10.8,58.0,3,3],[79.2,72.4,3,2]]},"mining_refinery":{"beacons":[[89.5,16.5],[111.5,49.5],[14.5,79.2],[101.5,87.5],[34.0,96.0],[87.6,99.0]],"windows":[[78.6,42.6,12,7],[46.6,83.5,14,4],[95.5,49.1,10,6],[21.9,69.2,11,3],[83.4,82.9,10,3],[77.9,52.2,11,4],[112.3,66.8,6,4],[52.6,48.7,3,9],[24.4,47.0,6,3],[35.2,69.3,7,3],[47.5,93.9,6,3],[66.8,85.5,7,2],[92.3,57.8,4,4],[48.5,30.4,8,4],[40.5,27.0,6,3]]},"radial_docking_hub":{"beacons":[[64.5,3.0],[68.0,7.0],[28.2,74.2],[68.8,101.0]],"windows":[[34.1,88.3,7,9],[99.7,29.0,7,9],[91.6,88.0,6,9],[68.0,21.5,9,2],[50.4,38.3,6,6],[75.7,38.5,6,6],[75.2,62.5,6,6],[82.6,50.4,4,4],[43.5,50.3,4,4],[18.0,57.5,7,2],[107.2,57.5,7,2],[50.4,62.4,6,6],[63.2,68.4,5,3],[63.0,32.5,5,2],[23.4,90.4,4,4],[55.0,50.5,1,8]]},"research_outpost":{"beacons":[[59.0,5.0],[37.5,15.0],[99.0,30.5],[100.5,76.5]],"windows":[[63.6,77.3,12,3],[58.5,51.0,6,3],[104.8,67.3,8,3],[28.5,53.5,8,2],[92.8,67.1,7,3],[81.5,29.5,6,2],[64.0,51.0,3,3],[85.0,40.0,5,1],[65.6,86.0,2,3],[65.4,90.8,2,3]]},"ring_station":{"beacons":[[66.6,8.8],[23.5,47.5],[14.8,62.5],[116.2,62.2],[66.5,111.5]],"windows":[[31.5,62.0,4,5],[100.5,62.0,4,5],[66.5,26.0,6,3],[66.5,98.0,6,3],[85.5,97.2,8,5],[90.6,62.4,7,3],[42.0,62.5,7,2],[46.1,28.1,8,5],[66.5,86.0,2,5],[66.7,78.4,3,4],[66.8,44.8,3,4],[82.9,62.9,3,3],[66.4,38.3,2,4],[73.0,62.0,1,7],[51.0,62.7,3,3],[66.6,34.2,2,3]]}};
+
+function stationsInRegion(rx, ry) {
+  const key = rx + ',' + ry;
+  if (stationRegions.has(key)) return stationRegions.get(key);
+  const rand = mulberry32(hashChunk(rx + 7919, ry - 104729));
+  let list = [];
+  const present = rand() < STATION_CHANCE;
+  const x = (rx + 0.15 + rand() * 0.7) * STATION_REGION_SIZE;
+  const y = (ry + 0.15 + rand() * 0.7) * STATION_REGION_SIZE;
+  const type = STATION_TYPES[Math.floor(rand() * STATION_TYPES.length)];
+  if (present && Math.hypot(x, y) > STATION_CLEAR_RADIUS) list = [{ x, y, type, scale: STATION_SCALE, radius: STATION_RADIUS }];
+  stationRegions.set(key, list);
+  return list;
+}
+
+const STATION_SELL_RANGE = 450;     // how close the ship must be for the sell button to appear
+
+// Stations in the regions around a world position.
+function stationsNear(x, y) {
+  const rx = Math.floor(x / STATION_REGION_SIZE);
+  const ry = Math.floor(y / STATION_REGION_SIZE);
+  const out = [];
+  for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) out.push(...stationsInRegion(rx + i, ry + j));
+  return out;
+}
+
 function generateChunk(cx, cy, home) {
   const rand = mulberry32(hashChunk(cx, cy));
   const count = 1 + Math.floor(rand() * 3); // 1–3 asteroids per chunk
@@ -231,6 +410,7 @@ function generateChunk(cx, cy, home) {
     asteroid.health = asteroid.maxHealth = asteroid.mass * HEALTH_PER_MASS;
     asteroid.home = home; // the chunk this asteroid belongs to
     if (Math.hypot(x, y) < SAFE_RADIUS) continue;
+    if (stationsNear(x, y).some((st) => Math.hypot(st.x - x, st.y - y) < st.radius + asteroid.radius)) continue;
     // Don't spawn on top of another asteroid from the same chunk.
     const overlaps = asteroids.some(
       (o) => Math.hypot(o.x - x, o.y - y) < o.radius + asteroid.radius
@@ -289,6 +469,7 @@ let enemyBolts = [];  // red bolts fired by enemies
 let enemySpawnTimer = ENEMY_FIRST_SPAWN;
 const beam = { active: false, x0: 0, y0: 0, x1: 0, y1: 0, hit: null }; // the mining laser this frame
 const resources = { copper: 0, gold: 0, crystal: 0 }; // what the player has collected
+let credits = 0; // earned by selling resources at stations (selling is not built yet)
 let fireCooldown = 0;
 let reverseFiring = false; // true while the reverse thrusters are actually pushing
 let nextGunSide = -1; // alternates between the left (-1) and right (1) wing
@@ -379,6 +560,7 @@ function resolveCollisions() {
 // ---------- Weapons ----------
 // Fires one bolt, alternating between the left and right wing.
 function fireBolt() {
+  playSound('bolt_fire_0' + (1 + Math.floor(Math.random() * 3)));
   const dirX = Math.sin(ship.angle);   // direction the ship is facing
   const dirY = -Math.cos(ship.angle);
   const sideX = Math.cos(ship.angle);  // points out of the ship's right wing
@@ -426,6 +608,8 @@ function damageShip(amount, angle = Math.random() * Math.PI * 2) {
     shieldHits.push({ angle, strength: Math.min(1, 0.5 + absorbed / 40), age: 0 });
   }
   ship.health = Math.max(0, ship.health - (amount - absorbed));
+  if (absorbed > 0) playSound('shield_hit');
+  if (amount - absorbed > 0) playSound('hull_hit_collision_thud');
   ship.shieldCooldown = SHIELD_REGEN_DELAY; // being hit pauses the recharge
 
   if (ship.health <= 0) destroyShip();
@@ -441,6 +625,7 @@ const HULL_PALETTE = ['#e8e4e0', '#e8e4e0', '#f08030', '#f08030', '#7a8a96', '#2
 const ENEMY_HULL_PALETTE = ['#8a6a85', '#6b4f66', '#c8323c', '#c8323c', '#3b2a3c', '#ff5a5a']; // matches the enemy's colours
 
 function destroyShip() {
+  playSound('ship_explosion');
   ship.dead = true;
   ship.deadTime = 0;
   ship.vx = ship.vy = ship.angVel = 0;
@@ -736,6 +921,7 @@ function updateEnemy(e, dt) {
 }
 
 function fireEnemyBolt(e) {
+  playSoundAt('enemy_bolt_fire', e.x, e.y);
   const side = e.gunSide;
   e.gunSide = -e.gunSide;
   const dirX = Math.sin(e.angle);
@@ -804,6 +990,7 @@ function damageAsteroid(a, amount) {
 
 function breakAsteroid(a) {
   a.dead = true;
+  playSoundAt('asteroid_break', a.x, a.y);
   const list = a.home.asteroids;
   const index = list.indexOf(a);
   if (index !== -1) list.splice(index, 1);
@@ -846,6 +1033,7 @@ function updatePickups(dt) {
 
     if (dist < COLLECT_RADIUS && !ship.dead) {
       resources[p.type]++;
+      playSound('resource_pickup');
       return false;
     }
     if (dist > PICKUP_CULL_DISTANCE) return false;
@@ -1061,6 +1249,7 @@ function updateBolts(dt) {
 // ---------- Update ----------
 function update(dt) {
   time += dt;
+  updateAudio();
 
   // The ship eases into a turn and keeps swinging for a moment after you let go.
   const turn = (right() ? 1 : 0) - (left() ? 1 : 0);
@@ -1302,10 +1491,19 @@ function drawPickups(camX, camY) {
 }
 
 // Resource counter in the top-right corner.
+// Top-right: credits and resources, with an Open (inventory) button beneath.
+const HUD_PANEL_WIDTH = 200;
 function drawHud() {
-  const rowH = 34;
-  const panelW = 104;
-  const panelH = RESOURCE_TYPES.length * rowH + 12;
+  const rows = [
+    ['Credits', credits],
+    ['Copper', resources.copper],
+    ['Crystals', resources.crystal],
+    ['Gold', resources.gold],
+  ];
+  const rowH = 30;
+  const pad = 14;
+  const panelW = HUD_PANEL_WIDTH;
+  const panelH = rows.length * rowH + pad * 2 - 6;
   const left = window.innerWidth - HUD_MARGIN - panelW;
   const top = HUD_MARGIN;
 
@@ -1316,15 +1514,31 @@ function drawHud() {
   ctx.lineWidth = 1;
   ctx.strokeRect(left + 0.5, top + 0.5, panelW - 1, panelH - 1);
 
-  ctx.font = 'bold 20px ui-monospace, Menlo, Consolas, monospace';
-  ctx.textAlign = 'right';
   ctx.textBaseline = 'middle';
-  RESOURCE_TYPES.forEach((type, i) => {
-    const cy = top + 6 + rowH * i + rowH / 2;
-    drawSprite(images.fragments[type][1], left + 24, cy, 1.8, 0);
+  rows.forEach(([label, value], i) => {
+    const cy = top + pad + rowH * i + rowH / 2 - 3;
+    ctx.font = '14px ui-monospace, Menlo, Consolas, monospace';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = 'rgba(232, 240, 255, 0.7)';
+    ctx.fillText(label, left + pad, cy);
+    ctx.font = 'bold 18px ui-monospace, Menlo, Consolas, monospace';
+    ctx.textAlign = 'right';
     ctx.fillStyle = '#e8f0ff';
-    ctx.fillText(String(resources[type]), left + panelW - 12, cy + 1);
+    ctx.fillText(String(value), left + panelW - pad, cy + 1);
   });
+
+  // Open button (opens the inventory once that exists).
+  const btnH = 44;
+  const btnTop = top + panelH + 10;
+  uiButtons.open = { x: left, y: btnTop, w: panelW, h: btnH };
+  ctx.fillStyle = 'rgba(5, 4, 10, 0.65)';
+  ctx.fillRect(left, btnTop, panelW, btnH);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.15)';
+  ctx.strokeRect(left + 0.5, btnTop + 0.5, panelW - 1, btnH - 1);
+  ctx.font = 'bold 14px ui-monospace, Menlo, Consolas, monospace';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#e8f0ff';
+  ctx.fillText('Open', left + panelW / 2, btnTop + btnH / 2 + 1);
   ctx.restore();
 }
 
@@ -1349,27 +1563,30 @@ function drawStatusBars() {
 
 // Shows which weapon is selected (keys 1 and 2) along the bottom of the screen.
 function drawWeaponSelector() {
-  const options = [['bolts', '1', 'BOLTS'], ['mining', '2', 'MINING LASER']];
-  const boxW = 150;
-  const boxH = 32;
-  const gap = 8;
-  const totalW = options.length * boxW + (options.length - 1) * gap;
-  const top = window.innerHeight - HUD_MARGIN - boxH;
+  const options = [['bolts', '1', ['Pulse', 'Cannon']], ['mining', '2', ['Mining', 'Laser']]];
+  const size = 88;
+  const gap = 16;
+  const totalW = options.length * size + (options.length - 1) * gap;
+  const top = window.innerHeight - HUD_MARGIN - size;
 
   ctx.save();
-  ctx.font = 'bold 13px ui-monospace, Menlo, Consolas, monospace';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  options.forEach(([name, key, label], i) => {
-    const left = Math.round((window.innerWidth - totalW) / 2 + i * (boxW + gap));
+  options.forEach(([name, key, lines], i) => {
+    const left = Math.round((window.innerWidth - totalW) / 2 + i * (size + gap));
     const active = weapon === name;
     ctx.fillStyle = active ? 'rgba(40, 70, 110, 0.75)' : 'rgba(5, 4, 10, 0.6)';
-    ctx.fillRect(left, top, boxW, boxH);
+    ctx.fillRect(left, top, size, size);
     ctx.strokeStyle = active ? 'rgba(140, 200, 255, 0.9)' : 'rgba(255, 255, 255, 0.15)';
     ctx.lineWidth = 1;
-    ctx.strokeRect(left + 0.5, top + 0.5, boxW - 1, boxH - 1);
+    ctx.strokeRect(left + 0.5, top + 0.5, size - 1, size - 1);
+    ctx.fillStyle = active ? 'rgba(255, 255, 255, 0.8)' : 'rgba(232, 240, 255, 0.4)';
+    ctx.font = 'bold 11px ui-monospace, Menlo, Consolas, monospace';
+    ctx.fillText('[' + key + ']', left + size / 2, top + 14);
     ctx.fillStyle = active ? '#ffffff' : 'rgba(232, 240, 255, 0.55)';
-    ctx.fillText('[' + key + '] ' + label, left + boxW / 2, top + boxH / 2 + 1);
+    ctx.font = 'bold 13px ui-monospace, Menlo, Consolas, monospace';
+    ctx.fillText(lines[0], left + size / 2, top + size / 2 + 4);
+    ctx.fillText(lines[1], left + size / 2, top + size / 2 + 21);
   });
   ctx.restore();
 }
@@ -1388,6 +1605,75 @@ function drawDust(camX, camY) {
       ctx.fillStyle = 'rgba(' + d.colour + ', ' + (1 - p).toFixed(3) + ')';
       ctx.fillRect(x - d.size / 2, y - d.size / 2, d.size, d.size);
     }
+  }
+}
+
+function drawStationLights(st, sx, sy) {
+  const lights = STATION_LIGHTS[st.type];
+  if (!lights) return;
+  const u = st.scale;
+  const offset = st.x * 0.0013;
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.imageSmoothingEnabled = true;
+
+  // Windows and panels: a warm glow that pulses gently, each at its own pace.
+  lights.windows.forEach((w, j) => {
+    const pulse = 0.5 + 0.5 * Math.sin(time * (1.1 + (j % 4) * 0.35) + j * 1.9 + offset * 7);
+    const wx = sx + (w[0] - 64) * u;
+    const wy = sy + (w[1] - 64) * u;
+    const ww = w[2] * u;
+    const wh = w[3] * u;
+    ctx.fillStyle = 'rgba(255, 200, 110, ' + (0.12 + 0.28 * pulse).toFixed(3) + ')';
+    ctx.fillRect(wx - ww / 2, wy - wh / 2, ww, wh);
+    ctx.fillStyle = 'rgba(255, 170, 70, ' + (0.04 + 0.06 * pulse).toFixed(3) + ')';
+    ctx.fillRect(wx - ww / 2 - 4, wy - wh / 2 - 4, ww + 8, wh + 8);
+  });
+
+  // Beacons on the tips: sharp red-orange flashes with a soft glow, out of step with each other.
+  lights.beacons.forEach((b, i) => {
+    const period = 1.5 + (i % 3) * 0.4;
+    const t = (((time / period) + i * 0.29 + offset) % 1 + 1) % 1;
+    if (t > 0.22) return;
+    const k = 1 - t / 0.22;
+    const bx = sx + (b[0] - 64) * u;
+    const by = sy + (b[1] - 64) * u;
+    const r = 34 * (0.6 + 0.4 * k);
+    const g = ctx.createRadialGradient(bx, by, 0, bx, by, r);
+    g.addColorStop(0, 'rgba(255, 90, 50, ' + (0.85 * k).toFixed(3) + ')');
+    g.addColorStop(1, 'rgba(255, 60, 30, 0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(bx - r, by - r, r * 2, r * 2);
+    ctx.fillStyle = 'rgba(255, 235, 210, ' + k.toFixed(3) + ')';
+    ctx.fillRect(bx - u * 0.75, by - u * 0.75, u * 1.5, u * 1.5);
+  });
+  ctx.restore();
+}
+
+// A "Sell resources" button floats above any station the ship is close to.
+function drawStationPrompts(camX, camY) {
+  uiButtons.sell = [];
+  if (ship.dead) return;
+  for (const st of stationsNear(ship.x, ship.y)) {
+    if (Math.hypot(st.x - ship.x, st.y - ship.y) > STATION_SELL_RANGE) continue;
+    const w = 170;
+    const h = 38;
+    // Sits just above the station, but is kept on screen while the ship is in range.
+    const cx = Math.min(Math.max(Math.round(st.x - camX), w / 2 + 8), window.innerWidth - w / 2 - 8);
+    const top = Math.max(Math.round(st.y - camY - 64 * st.scale - h - 14), 8);
+    uiButtons.sell.push({ x: cx - w / 2, y: top, w, h });
+    ctx.save();
+    ctx.fillStyle = 'rgba(40, 70, 110, 0.85)';
+    ctx.fillRect(cx - w / 2, top, w, h);
+    ctx.strokeStyle = 'rgba(140, 200, 255, 0.9)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(cx - w / 2 + 0.5, top + 0.5, w - 1, h - 1);
+    ctx.font = 'bold 14px ui-monospace, Menlo, Consolas, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('Sell resources', cx, top + h / 2 + 1);
+    ctx.restore();
   }
 }
 
@@ -1551,6 +1837,15 @@ function draw() {
   const camX = ship.x - w / 2;
   const camY = ship.y - h / 2;
 
+  for (const st of stationsNear(ship.x, ship.y)) {
+    const sx = st.x - camX;
+    const sy = st.y - camY;
+    const margin = 64 * st.scale;
+    if (sx < -margin || sx > w + margin || sy < -margin || sy > h + margin) continue;
+    drawSprite(images[st.type], sx, sy, st.scale, 0);
+    drawStationLights(st, sx, sy);
+  }
+
   for (const a of asteroids) {
     const sx = a.x - camX;
     const sy = a.y - camY;
@@ -1575,6 +1870,7 @@ function draw() {
     drawShieldEffect(w / 2, h / 2);
   }
 
+  drawStationPrompts(camX, camY);
   drawHud();
   drawStatusBars();
   drawWeaponSelector();
